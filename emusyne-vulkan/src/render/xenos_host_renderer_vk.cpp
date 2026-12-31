@@ -459,7 +459,7 @@ void xenos_host_renderer::note_published(u64 flips, u64 flip_at, u64 frame) {
         flip_times.skipped += flips - flip_times.last - 1;
         ++flip_times.pictures;
         flip_times.us.push_back(static_cast<u32>(std::min<u64>(now > flip_at ? (now - flip_at) / 1000 : 0, 10'000'000)));
-        static const bool often = std::getenv("XBOX360_FLIP_STATS") != nullptr;
+        static const bool often = test_env("XBOX360_FLIP_STATS") != nullptr;
         if (flip_times.us.size() >= 600) {
             if (often) flip_times.print((" (to refresh " + std::to_string(frame) + ")").c_str());
             flip_times.us.clear();
@@ -469,7 +469,7 @@ void xenos_host_renderer::note_published(u64 flips, u64 flip_at, u64 frame) {
 }
 
 void xenos_host_renderer::film_picture(i32 slot, u64 frame) {
-    static const char *const asked = std::getenv("XBOX360_FILM");
+    static const char *const asked = test_env("XBOX360_FILM");
     if (!asked) return;
     if (!film.every) {
         film.path = asked;

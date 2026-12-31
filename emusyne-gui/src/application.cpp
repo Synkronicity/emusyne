@@ -12143,6 +12143,7 @@ void imgui_emusyne_app::render_bios_warning()
     // The console interface draws its own: a controller cannot work this modal.
     if (console.active) { console.render_bios_warning(*this); return; }
     console.poll_bios_scan(*this);
+    console.poll_xbox360_build(*this);
     if (show_bios_warning) ImGui::OpenPopup("Missing BIOS");
 
     bool resume = false;
@@ -12226,6 +12227,7 @@ void imgui_emusyne_app::render_bios_warning()
                 ImGui::TextUnformatted(found.c_str());
             ImGui::Spacing();
 
+            if (system == jsm::systems::XBOX360) console.xbox360_setup_section(*this);
             if (bios_download_available(bios_warning_system)) {
                 ImGui::Separator();
                 ImGui::Spacing();
@@ -18028,8 +18030,12 @@ int imgui_emusyne_app::do_setup_before_mainloop()
             return -1;
         }
         if (!machine_can_run(which)) return 0; // the GUI stays up to say why
-        if (!check_required_bios_or_warn(which))
+        if (!check_required_bios_or_warn(which)) {
+            // Once its BIOS is in place the launch goes on, as one from the games list or the menu does.
+            if (std::strcmp(startup_load_path, "-")) bios_resume = {bios_resume_kind::load_path, which, startup_load_path, startup_load_folder};
+            else bios_resume = {bios_resume_kind::boot, which};
             return 0;
+        }
         // SYSTEM:- powers the machine on with no media, as the menu's boot of its BIOS does (a
         // console to its dashboard).
         if (!std::strcmp(startup_load_path, "-")) {
@@ -18848,6 +18854,12 @@ static bool machine_disk_slot(full_system *fsys, std::string &slot_id, std::stri
     return false;
 }
 
+std::string imgui_emusyne_app::running_disk_path() const
+{
+    std::string slot, path;
+    return machine_disk_slot(fsys, slot, path) ? path : std::string();
+}
+
 static std::string machine_game_disc(const imgui_emusyne_app &app)
 {
     const full_system *fsys = app.fsys;
@@ -18863,9 +18875,9 @@ static std::string machine_game_disc(const imgui_emusyne_app &app)
 const char *imgui_emusyne_app::xbox_disk_choice_text(bool change, bool x360)
 {
     if (x360)
-        return "This Xbox 360 has no hard drive yet. Emusyne can make one: a 20 GB drive that takes little space on "
-               "your computer until it fills; the console formats it at its first start. Gamer profiles and saves go "
-               "on it, so a game can't save without one.\n\nOr use an Xbox 360 hard drive you already have (.qcow2).";
+        return "This Xbox 360 has no hard drive yet. Emusyne can make one. Whatever its size, it takes up little "
+               "space on your computer until games are installed on it. Gamer profiles and saves go on it, so a game "
+               "can't save without one.\n\nOr use an Xbox 360 hard drive you already have (.qcow2).";
     return change
         ? "This game plays on the hard disk Emusyne made. To play your xemu saves, use xemu's hard disk "
           "(.qcow2 or .bin) instead. The game starts again on that disk; this one is kept."
@@ -18874,11 +18886,22 @@ const char *imgui_emusyne_app::xbox_disk_choice_text(bool change, bool x360)
           "your xemu saves, use xemu's hard disk (.qcow2 or .bin) instead.";
 }
 
+std::vector<imgui_emusyne_app::xbox_disk_answer> imgui_emusyne_app::xbox_disk_answers(bool change, bool x360)
+{
+    std::vector<xbox_disk_answer> answers{xbox_disk_answer::new_or_keep};
+    if (x360) answers.insert(answers.end(), {xbox_disk_answer::new_60gb, xbox_disk_answer::new_20gb});
+    answers.push_back(xbox_disk_answer::use_xemu);
+    if (!change) answers.push_back(xbox_disk_answer::cancel);
+    return answers;
+}
+
 const char *imgui_emusyne_app::xbox_disk_answer_label(xbox_disk_answer answer, bool change, bool x360)
 {
     if (x360) {
         switch (answer) {
-        case xbox_disk_answer::new_or_keep: return "Make a new hard drive";
+        case xbox_disk_answer::new_or_keep: return "Make a 120 GB hard drive (recommended)";
+        case xbox_disk_answer::new_60gb: return "Make a 60 GB hard drive";
+        case xbox_disk_answer::new_20gb: return "Make a 20 GB hard drive";
         case xbox_disk_answer::use_xemu: return "Use another hard drive (.qcow2)…";
         case xbox_disk_answer::cancel: return "Cancel";
         }
@@ -18886,6 +18909,7 @@ const char *imgui_emusyne_app::xbox_disk_answer_label(xbox_disk_answer answer, b
     switch (answer) {
     case xbox_disk_answer::new_or_keep:
         return change ? "Keep this hard disk" : "Make a new hard disk";
+    case xbox_disk_answer::new_60gb: case xbox_disk_answer::new_20gb: break; // the 360's
     case xbox_disk_answer::use_xemu: return "Use an xemu hard disk (.qcow2 or .bin)…";
     case xbox_disk_answer::cancel: return "Cancel";
     }
@@ -19033,7 +19057,7 @@ void imgui_emusyne_app::answer_xbox_disk_choice(xbox_disk_answer answer)
 #endif
 }
 
-// The Xbox 360's drive question answered: a new drive (a blank, sparse QCOW2 of the launch drive's 20 GB, which the
+// The Xbox 360's drive question answered: a new drive (a blank, sparse QCOW2 of the size chosen, which the
 // console formats at its first start), or one the player has; the game then starts on it, and its games play on it
 // from then on (do_play keeps it in the settings).
 void imgui_emusyne_app::answer_x360_disk_choice(xbox_disk_answer answer)
@@ -19045,7 +19069,7 @@ void imgui_emusyne_app::answer_x360_disk_choice(xbox_disk_answer answer)
         return;
     }
     std::string path;
-    if (answer == xbox_disk_answer::new_or_keep) {
+    if (answer != xbox_disk_answer::use_xemu) {
         const std::string own = own_x360_drive_path(settings);
         std::error_code exists_error;
         std::filesystem::path suggested(own);
@@ -19054,9 +19078,10 @@ void imgui_emusyne_app::answer_x360_disk_choice(xbox_disk_answer answer)
         // Sparse: a few MB on this computer until the console fills it.
         path = pick_xbox_machine_path("Save the new Xbox 360 hard drive", suggested.string(), u64(64) << 20, choice.error);
         if (path.empty()) return;
-        constexpr u64 launch_drive_bytes = 39070080ull * 512; // the catalog's blank (xbox360_catalog.cpp)
+        // The sectors real drives of these sizes have.
+        const u64 sectors = answer == xbox_disk_answer::new_20gb ? 39070080 : answer == xbox_disk_answer::new_60gb ? 117210240 : 234441648;
         std::string why;
-        if (!qcow2_host::create_disk(path, launch_drive_bytes, {}, why)) {
+        if (!qcow2_host::create_disk(path, sectors * 512, {}, why)) {
             choice.error = "The hard drive could not be made: " + why + ".";
             return;
         }
@@ -19109,9 +19134,7 @@ void imgui_emusyne_app::render_xbox_disk_choice()
     }
     ImGui::PopTextWrapPos();
     ImGui::Spacing();
-    for (const xbox_disk_answer answer : {xbox_disk_answer::new_or_keep, xbox_disk_answer::use_xemu,
-                                          xbox_disk_answer::cancel}) {
-        if (change && answer == xbox_disk_answer::cancel) continue;
+    for (const xbox_disk_answer answer : xbox_disk_answers(change, x360)) {
         if (ImGui::Button(xbox_disk_answer_label(answer, change, x360), ImVec2(width, 0))) {
             answer_xbox_disk_choice(answer);
             break;
@@ -19856,7 +19879,12 @@ void imgui_emusyne_app::render_first_run_screen()
         // A portable profile keeps everything beside the program: its saves too.
         if (m == AppSettings::ProfileMode::Portable && settings.get_saves_dir().empty())
             settings.set_saves_dir(settings.portable_saves_dir().c_str());
-        if (choosing_systems) settings.set_systems_enabled(choice_systems(first_run_system_choice));
+        if (choosing_systems) {
+            auto chosen = choice_systems(first_run_system_choice);
+            // "Xbox only" leaves the 360 unsaid: it is asked about next (xbox360_ask.cpp).
+            if (first_run_system_choice == 1) std::erase_if(chosen, [](const auto &system) { return system.first == "xbox360"; });
+            settings.set_systems_enabled(chosen);
+        }
         settings.set<setting::notify_updates>(first_run_notify_updates);
         settings.set<setting::notify_updates_asked>(true);
         apply_compatibility_settings(settings);
@@ -20140,6 +20168,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
     apply_ui_theme();
     if (el1_stop_ends_app()) return;
     if (needs_first_run) { render_first_run_screen(); return; } // full-window mode until a profile is chosen
+    look_for_xbox360_ask();
     { u64 _rp0=SDL_GetTicksNS(); reap_fsys(); g_ml_reap_ns += SDL_GetTicksNS()-_rp0; } // free cores deferred from last frame's switch (GPU now idle) before any drawing
     hotkey_state.new_frame(settings);
     if (exit_by_hotkey(io)) return;
@@ -21611,6 +21640,8 @@ void imgui_emusyne_app::end_frame_ui()
     render_steel_battalion_notice();
     poll_update_check();
     render_update_ask();
+    ask_xbox360();
+    watch_disk_space();
     render_insignia_notice();
     render_load_error();
     render_machine_stopped();

@@ -19,6 +19,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "helpers/test_env.h"
 #include "helpers/wall_stamp.h"
 #include "helpers/ram_write_log.h"
 #include "helpers/report_unmodelled.h"
@@ -541,7 +542,7 @@ void render_jitter() {
     };
     static config c = [] {
         config r;
-        if (const char *j = std::getenv("XBOX360_RENDER_JITTER")) {
+        if (const char *j = test_env("XBOX360_RENDER_JITTER")) {
             char *end{};
             r.permille = static_cast<u32>(std::strtoul(j, &end, 10));
             r.max_us = std::max<u64>(1, *end == ',' ? std::strtoull(end + 1, &end, 10) : 2000);
@@ -731,7 +732,7 @@ VkSamplerAddressMode address_mode(u32 clamp) {
 // all-commands and all-memory (a hazard a barrier's narrower scope leaves is gone), and one at each batch's start.
 bool full_barriers() {
     static const bool on = [] {
-        const char *v = std::getenv("XBOX360_DEBUG_FULL_BARRIERS");
+        const char *v = test_env("XBOX360_DEBUG_FULL_BARRIERS");
         return v && v[0] == '1';
     }();
     return on;
@@ -841,7 +842,7 @@ bool xenos_render_worker::start(vk_context *context, const std::string &shader_p
 // block-compressed images, which a clear cannot fill, and the draws' arenas after their first use, which hold older draws' data.
 static u32 poison_of() {
     static const u32 n = [] {
-        const char *v = std::getenv("XBOX360_POISON");
+        const char *v = test_env("XBOX360_POISON");
         const u32 kind = v ? static_cast<u32>(std::strtoul(v, nullptr, 0)) : 0;
         if (kind) std::fprintf(stderr, "[xenos renderer] XBOX360_POISON=%u: fresh buffers and images are filled before use\n", kind);
         return kind;
@@ -1179,7 +1180,7 @@ void xenos_renderer::free_made(batch_resources &made) {
 void xenos_renderer::free_image(image &i) {
     if (!i.handle) return;
     const size_t bytes = i.bytes();
-    static const bool pool_mips = !(std::getenv("XBOX360_POOL_MIPS") && std::getenv("XBOX360_POOL_MIPS")[0] == '0'); // =0 (a test switch): none with mip levels
+    static const bool pool_mips = !(test_env("XBOX360_POOL_MIPS") && test_env("XBOX360_POOL_MIPS")[0] == '0'); // =0 (a test switch): none with mip levels
     if (i.view && i.width && (i.levels == 1 || pool_mips) && pool_room(bytes)) {
         pooled_bytes += bytes;
         i.pooled_at = ++pool_clock, i.pooled_in = batch_number;
@@ -1367,14 +1368,14 @@ bool xenos_renderer::setup(vk_context *context) {
         VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
         VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver};
         vkGetPhysicalDeviceProperties2(vk->phys, &properties);
-        const char *keep = std::getenv("XBOX360_HOST_BARRIERS");
+        const char *keep = test_env("XBOX360_HOST_BARRIERS");
         host_barriers = (keep && keep[0] == '1') || driver.driverID != VK_DRIVER_ID_MOLTENVK ||
                         properties.properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
-        const char *early = std::getenv("XBOX360_EARLY_TESTS");
+        const char *early = test_env("XBOX360_EARLY_TESTS");
         tests_early = early ? early[0] != '0' : driver.driverID != VK_DRIVER_ID_MOLTENVK;
         // Mesa's RADV alone by itself: another driver may link as fast (NVIDIA's says so), but what a linked pipeline costs its GPU, and
         // that its pictures are the same, has been seen on RADV only. XBOX360_FAST_LINK=1: wherever the driver has it.
-        const char *link = std::getenv("XBOX360_FAST_LINK");
+        const char *link = test_env("XBOX360_FAST_LINK");
         fast_linking = !vk->fast_link || (link ? link[0] == '0' : driver.driverID != VK_DRIVER_ID_MESA_RADV) ? 0 : link && link[0] == 'o' ? 2 : 1;
         const char *open = test_env("XBOX360_OPEN");
         open_states = fast_linking == 1 && general_mode() == 1 && vk->dynamic_topology ? static_cast<u8>(open && *open ? std::atoi(open) : 1) : 0;
@@ -1383,21 +1384,21 @@ bool xenos_renderer::setup(vk_context *context) {
         // Where every pipeline is built whole (general_first, below): by itself on AMD's Windows driver alone, where its modules'
         // compile times and its pictures have been seen (Rise of the Tomb Raider). XBOX360_OPEN_LAYOUT=1 or 0.
         open_layouts_whole = layouts ? layouts[0] == '1' : driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY;
-        const char *no_pixel = std::getenv("XBOX360_NO_PIXEL");
+        const char *no_pixel = test_env("XBOX360_NO_PIXEL");
         no_pixel_stage = tests_early && (no_pixel ? no_pixel[0] != '0' : driver.driverID != VK_DRIVER_ID_MOLTENVK);
         // A view's picture of four 8:8:8:8 samples averaged is written as the host's own resolve averages them (xenos_resolve.comp):
         // AMD's Windows driver's, found by its results. Another's is not known: there such a resolve is carried into its surface
         // and resolved by the host. XBOX360_VIEW_AVERAGES=1 or 0.
-        const char *averages = std::getenv("XBOX360_VIEW_AVERAGES");
+        const char *averages = test_env("XBOX360_VIEW_AVERAGES");
         view_averages = averages ? averages[0] != '0' : driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY;
-        const char *fill_pass = std::getenv("XBOX360_FILL_PASS");
+        const char *fill_pass = test_env("XBOX360_FILL_PASS");
         fill_in_pass = fill_pass ? fill_pass[0] != '0' : driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY;
         // Metal's compiles of a draw's pipeline measured 6 to 130 ms; AMD's on Windows 250 to 780 ms.
-        const char *left_out_wait = std::getenv("XBOX360_LEFT_OUT_WAIT");
+        const char *left_out_wait = test_env("XBOX360_LEFT_OUT_WAIT");
         left_out_wait_ms = left_out_wait ? static_cast<u32>(std::strtoul(left_out_wait, nullptr, 0)) : driver.driverID == VK_DRIVER_ID_MOLTENVK ? 250 : 1000;
         // AMD's driver, and a queue family besides ours: 2x depth is unpacked before it is read (target_barrier).
         // XBOX360_UNPACK_DEPTH=0: not.
-        const char *unpack = std::getenv("XBOX360_UNPACK_DEPTH");
+        const char *unpack = test_env("XBOX360_UNPACK_DEPTH");
         u32 families = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(vk->phys, &families, nullptr);
         if (vk->sample_locations_2x && families > 1 && !(unpack && unpack[0] == '0') &&
@@ -1407,14 +1408,14 @@ bool xenos_renderer::setup(vk_context *context) {
         // Cry 3's 793 pipelines, 152 s with these two. RADV's less too: a first start of Rise of the
         // Tomb Raider to its ridge on a Steam Deck, 186 s for 2,900 pipelines and 63 for the halves, 126 and 38 with them. MoltenVK gains nothing, and Metal's pictures change in a few last bits.
         // XBOX360_FETCH_PIECES, XBOX360_HELPER_COPIES=1 or 0: each on any driver.
-        const char *in_pieces = std::getenv("XBOX360_FETCH_PIECES"), *copied = std::getenv("XBOX360_HELPER_COPIES");
+        const char *in_pieces = test_env("XBOX360_FETCH_PIECES"), *copied = test_env("XBOX360_HELPER_COPIES");
         const bool gains = driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY || driver.driverID == VK_DRIVER_ID_MESA_RADV;
         fetch_pieces = in_pieces ? in_pieces[0] != '0' : gains;
         helper_copies = copied ? copied[0] != '0' : gains;
         // A point-sampled read between two texels (fetch_nudge): NVIDIA's and Intel's GPUs take the other one. Seen with both
         // makers' drivers for Windows; Mesa's for the same chips are taken in unseen, as it is the chip that rounds.
         // XBOX360_NUDGE=1 or 0: on any driver.
-        const char *nudge = std::getenv("XBOX360_NUDGE");
+        const char *nudge = test_env("XBOX360_NUDGE");
         const auto is = [&](std::initializer_list<VkDriverId> ids) { return std::find(ids.begin(), ids.end(), driver.driverID) != ids.end(); };
         nudged_reads = !fetch_pieces && (nudge ? nudge[0] != '0'
                                                : is({VK_DRIVER_ID_NVIDIA_PROPRIETARY, VK_DRIVER_ID_MESA_NVK, VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS, VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA}));
@@ -1555,8 +1556,8 @@ bool xenos_renderer::setup(vk_context *context) {
         std::fprintf(stderr, "xenos renderer: the query blocks' compute pipeline could not be made\n");
         return false;
     }
-    counts_on_gpu = vk->external_memory_host && std::getenv("XBOX360_ZPD_ON_GPU") && std::getenv("XBOX360_ZPD_ON_GPU")[0] == '1';
-    zpd_verify = std::getenv("XBOX360_ZPD_VERIFY") != nullptr;
+    counts_on_gpu = vk->external_memory_host && test_env("XBOX360_ZPD_ON_GPU") && test_env("XBOX360_ZPD_ON_GPU")[0] == '1';
+    zpd_verify = test_env("XBOX360_ZPD_VERIFY") != nullptr;
     {
         // A multisampled depth target's resolve: its depth and stencil (sampled), the readback buffers.
         VkDescriptorSetLayoutBinding b[4]{};
@@ -1595,7 +1596,7 @@ bool xenos_renderer::setup(vk_context *context) {
     {
         // The same conversions with an image at one end (direct_resolves, direct_decodes): a pipeline for each kind of
         // target under one layout (the target, its stencil, the copy), and one for textures (the copy, the image).
-        const auto off = [](const char *name) { return std::getenv(name) && std::getenv(name)[0] == '0'; };
+        const auto off = [](const char *name) { return test_env(name) && test_env(name)[0] == '0'; };
         const auto direct = [&](std::initializer_list<VkDescriptorType> types, u32 push_bytes, VkDescriptorSetLayout &set_out, VkPipelineLayout &layout_out,
                                 std::initializer_list<std::pair<const u32 *, size_t>> codes, VkPipeline *pipelines_out) {
             VkDescriptorSetLayoutBinding b[4]{};
@@ -1640,7 +1641,7 @@ bool xenos_renderer::setup(vk_context *context) {
             return (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
         };
         resolve_views = !off("XBOX360_RESOLVE_VIEWS");
-        averaged_from_picture = std::getenv("XBOX360_AVERAGED_FROM_PICTURE") && std::getenv("XBOX360_AVERAGED_FROM_PICTURE")[0] == '1';
+        averaged_from_picture = test_env("XBOX360_AVERAGED_FROM_PICTURE") && test_env("XBOX360_AVERAGED_FROM_PICTURE")[0] == '1';
         view_pictures = resolve_views && !off("XBOX360_VIEW_PICTURES") && direct_resolves && vk->storage_write_any_format && stored(TARGET_FORMAT) && stored(PACKED10_FORMAT) &&
                         direct({SAMPLED, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, sizeof(resolve_push), view_picture_set_layout, view_picture_layout,
                                {{xenos_resolve_8_spv, sizeof xenos_resolve_8_spv}, {xenos_resolve_9_spv, sizeof xenos_resolve_9_spv}}, view_picture_pipelines.data());
@@ -1667,7 +1668,7 @@ bool xenos_renderer::setup(vk_context *context) {
             vkDestroyShaderModule(device, module, nullptr);
             if (!ok) return false;
         }
-        decoded_check = decoded_resolves && std::getenv("XBOX360_DECODED_RESOLVES") && std::getenv("XBOX360_DECODED_RESOLVES")[0] == '2';
+        decoded_check = decoded_resolves && test_env("XBOX360_DECODED_RESOLVES") && test_env("XBOX360_DECODED_RESOLVES")[0] == '2';
         // A depth resolve's conversion that writes its picture too (the command processor asks for one whatever the
         // path here: all three are needed).
         if (!direct({SAMPLED, SAMPLED, BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, sizeof(resolve_push), resolve_picture_set_layout, resolve_picture_layout,
@@ -1727,7 +1728,7 @@ bool xenos_renderer::setup(vk_context *context) {
         cli.pushConstantRangeCount = 2;
         cli.pPushConstantRanges = r;
         // XBOX360_STENCIL_BY_BITS=1 (a test's): as on a device whose shaders cannot write the stencil.
-        stencil_by_bits = !vk->stencil_export || (std::getenv("XBOX360_STENCIL_BY_BITS") && std::getenv("XBOX360_STENCIL_BY_BITS")[0] == '1');
+        stencil_by_bits = !vk->stencil_export || (test_env("XBOX360_STENCIL_BY_BITS") && test_env("XBOX360_STENCIL_BY_BITS")[0] == '1');
         if (stencil_by_bits) std::fprintf(stderr, "[xenos renderer] copies into depth targets draw their stencil bit by bit (%s)\n", vk->stencil_export ? "XBOX360_STENCIL_BY_BITS" : "no shader stencil export here");
         // The vertex stage, then the fragment stage's variants by kind * 4 + MSAA * 2 + source MSAA; kinds 4 and 5 are 1 and 3 by bits.
         const std::array<std::span<const u32>, 25> code{std::span<const u32>(xenos_edram_copy_vs_spv), std::span<const u32>(xenos_edram_copy_d0m0s0_spv), std::span<const u32>(xenos_edram_copy_d0m0s1_spv), std::span<const u32>(xenos_edram_copy_d0m1s0_spv), std::span<const u32>(xenos_edram_copy_d0m1s1_spv), std::span<const u32>(xenos_edram_copy_d1m0s0_spv), std::span<const u32>(xenos_edram_copy_d1m0s1_spv), std::span<const u32>(xenos_edram_copy_d1m1s0_spv), std::span<const u32>(xenos_edram_copy_d1m1s1_spv), std::span<const u32>(xenos_edram_copy_d2m0s0_spv), std::span<const u32>(xenos_edram_copy_d2m0s1_spv), std::span<const u32>(xenos_edram_copy_d2m1s0_spv), std::span<const u32>(xenos_edram_copy_d2m1s1_spv), std::span<const u32>(xenos_edram_copy_d3m0s0_spv), std::span<const u32>(xenos_edram_copy_d3m0s1_spv), std::span<const u32>(xenos_edram_copy_d3m1s0_spv), std::span<const u32>(xenos_edram_copy_d3m1s1_spv), std::span<const u32>(xenos_edram_copy_d5m0s0_spv), std::span<const u32>(xenos_edram_copy_d5m0s1_spv), std::span<const u32>(xenos_edram_copy_d5m1s0_spv), std::span<const u32>(xenos_edram_copy_d5m1s1_spv), std::span<const u32>(xenos_edram_copy_d7m0s0_spv), std::span<const u32>(xenos_edram_copy_d7m0s1_spv), std::span<const u32>(xenos_edram_copy_d7m1s0_spv), std::span<const u32>(xenos_edram_copy_d7m1s1_spv)};
@@ -1751,20 +1752,20 @@ bool xenos_renderer::setup(vk_context *context) {
     // 24-bit.
     VkFormatProperties fp{};
     vkGetPhysicalDeviceFormatProperties(vk->phys, VK_FORMAT_D32_SFLOAT_S8_UINT, &fp);
-    encoded_readback = !std::getenv("XBOX360_RESOLVE_ON_CPU");
-    if (const char *mb = std::getenv("XBOX360_DECODE_CACHE_MB")) decode_cache_budget = std::strtoull(mb, nullptr, 10) << 20;
-    if (const char *lazy = std::getenv("XBOX360_LAZY_ENCODE")) lazy_encodes = lazy[0] != '0';
-    verify_encode = std::getenv("XBOX360_VERIFY_ENCODE") != nullptr;
+    encoded_readback = !test_env("XBOX360_RESOLVE_ON_CPU");
+    if (const char *mb = test_env("XBOX360_DECODE_CACHE_MB")) decode_cache_budget = std::strtoull(mb, nullptr, 10) << 20;
+    if (const char *lazy = test_env("XBOX360_LAZY_ENCODE")) lazy_encodes = lazy[0] != '0';
+    verify_encode = test_env("XBOX360_VERIFY_ENCODE") != nullptr;
     // (The debugging aids that read the decoded texels want them decoded.)
-    block_textures = vk->texture_compression_bc && !(std::getenv("XBOX360_BC_TEXTURES") && std::getenv("XBOX360_BC_TEXTURES")[0] == '0') &&
-                     !std::getenv("XBOX360_TEXTURE_DUMP") && !std::getenv("XBOX360_MIP_CHECK");
+    block_textures = vk->texture_compression_bc && !(test_env("XBOX360_BC_TEXTURES") && test_env("XBOX360_BC_TEXTURES")[0] == '0') &&
+                     !test_env("XBOX360_TEXTURE_DUMP") && !test_env("XBOX360_MIP_CHECK");
     for (u32 n = 1; n < 6 && block_textures; ++n) {
         VkFormatProperties fp_bc{};
         vkGetPhysicalDeviceFormatProperties(vk->phys, BLOCK_FORMATS[n], &fp_bc);
         const VkFormatFeatureFlags all = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
         block_textures = (fp_bc.optimalTilingFeatures & all) == all;
     }
-    if (vk->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU && !(std::getenv("XBOX360_IMAGES_LARGE_HEAP") && std::getenv("XBOX360_IMAGES_LARGE_HEAP")[0] == '0')) {
+    if (vk->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU && !(test_env("XBOX360_IMAGES_LARGE_HEAP") && test_env("XBOX360_IMAGES_LARGE_HEAP")[0] == '0')) {
         const VkPhysicalDeviceMemoryProperties *m = nullptr;
         vmaGetMemoryProperties(vk->allocator, &m);
         VkDeviceSize local = 0;
@@ -1792,7 +1793,7 @@ bool xenos_renderer::setup(vk_context *context) {
                              static_cast<unsigned long long>(local >> 20), largest, static_cast<unsigned long long>(m->memoryHeaps[largest].size >> 20), pool.memoryTypeIndex);
         }
     }
-    pool_log = std::getenv("XBOX360_POOL_LOG") != nullptr;
+    pool_log = test_env("XBOX360_POOL_LOG") != nullptr;
     depth_format = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) ? VK_FORMAT_D32_SFLOAT_S8_UINT
                                                                                                : VK_FORMAT_D24_UNORM_S8_UINT;
     for (u32 msaa = 0; msaa < 3; ++msaa)
@@ -1818,7 +1819,7 @@ bool xenos_renderer::setup(vk_context *context) {
                                                                     usage, 0, &ip) == VK_SUCCESS &&
                            (ip.sampleCounts & (VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT)) == (VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT);
         // 8:8:8:8 gamma targets' (gamma_as_linear): 16-bit normalised where those blend and take 2x and 4x.
-        gamma_as_linear = !std::getenv("XBOX360_GAMMA_AS_BYTES") && blendable(VK_FORMAT_R16G16B16A16_UNORM) &&
+        gamma_as_linear = !test_env("XBOX360_GAMMA_AS_BYTES") && blendable(VK_FORMAT_R16G16B16A16_UNORM) &&
                           vkGetPhysicalDeviceImageFormatProperties(vk->phys, VK_FORMAT_R16G16B16A16_UNORM, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
                                                                    usage, 0, &ip) == VK_SUCCESS &&
                           (ip.sampleCounts & (VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT)) == (VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT);
@@ -1876,7 +1877,7 @@ bool xenos_renderer::setup(vk_context *context) {
 }
 
 void xenos_renderer::census_pass(u32 kind, VkExtent2D extent, const target *const *attachments, u32 count) {
-    static const bool on = std::getenv("XBOX360_PASS_CENSUS") != nullptr;
+    static const bool on = test_env("XBOX360_PASS_CENSUS") != nullptr;
     if (!on) return;
     static std::array<u64, 3> passes{}, bytes{};
     static std::map<std::pair<u32, u32>, u64> sizes; // draws' framebuffers by extent
@@ -1906,12 +1907,12 @@ void xenos_renderer::census_pass(u32 kind, VkExtent2D extent, const target *cons
 }
 
 void xenos_renderer::submit_start() {
-    const char *on = std::getenv("XBOX360_SUBMIT_THREAD");
+    const char *on = test_env("XBOX360_SUBMIT_THREAD");
     if ((on && on[0] == '0') || submits) return;
     submits = std::make_unique<submitter>();
     submitter &s = *submits;
     const VkQueue queue = vk->queue;
-    if (const char *r = std::getenv("XBOX360_RECORD_THREAD"); !r || r[0] != '0') {
+    if (const char *r = test_env("XBOX360_RECORD_THREAD"); !r || r[0] != '0') {
         recorder = std::make_unique<command_recorder>();
         recorder->hand_context = &s;
         recorder->hand = [](void *context, VkCommandBuffer cb, const command_recorder::chunk *c) {
@@ -2037,7 +2038,7 @@ void xenos_renderer::part_done(u32 which) {
 
 void xenos_renderer::job_ended(u64 ns) {
     static const u64 limit = [] {
-        const char *e = std::getenv("XBOX360_JOB_MS");
+        const char *e = test_env("XBOX360_JOB_MS");
         return (e ? std::strtoull(e, nullptr, 0) : 100) * 1'000'000ull;
     }();
     if (!limit || ns < limit || job_lines >= 2000) return;
@@ -2631,7 +2632,7 @@ VkFormat xenos_renderer::color_format(u32 format) {
 // XBOX360_EXTENT_USE=mask (a bisecting aid): where a draw's screen extent bounds it: 1 its target's
 // rows, 2 its EDRAM sync, 4 its pass's area, 8 its scissor. All by default.
 static u32 extent_use() {
-    static const u32 m = std::getenv("XBOX360_EXTENT_USE") ? static_cast<u32>(std::strtoul(std::getenv("XBOX360_EXTENT_USE"), nullptr, 0)) : 15u;
+    static const u32 m = test_env("XBOX360_EXTENT_USE") ? static_cast<u32>(std::strtoul(test_env("XBOX360_EXTENT_USE"), nullptr, 0)) : 15u;
     return m;
 }
 
@@ -2639,13 +2640,13 @@ xenos_renderer::target *xenos_renderer::target_for(bool depth, u32 base, u32 pit
     rows = std::clamp((rows + 15) & ~15u, 16u, 16384u);
     // XBOX360_DEBUG_MIN_TARGET_ROWS=n (a test of live's history in a replay): every target at least n rows tall, as
     // a live run's are where an earlier, taller frame made them (Far Cry 3's 720-row menus before its 704-row scenes).
-    static const u32 min_rows = std::getenv("XBOX360_DEBUG_MIN_TARGET_ROWS") ? static_cast<u32>(std::atoi(std::getenv("XBOX360_DEBUG_MIN_TARGET_ROWS"))) : 0;
+    static const u32 min_rows = test_env("XBOX360_DEBUG_MIN_TARGET_ROWS") ? static_cast<u32>(std::atoi(test_env("XBOX360_DEBUG_MIN_TARGET_ROWS"))) : 0;
     rows = std::max(rows, std::min((min_rows + 15) & ~15u, 16384u));
     if (depth) format = 0;
     // 2:10:10:10 float by its two names (3, and 0xC "as 16:16:16:16", which only blends at another precision): the same bits
     // in EDRAM, so one image. Apart, a game that draws its scene as one and its blended draws as the other had the whole
     // target copied at each change (Red Dead Redemption: ~25 times in three pictures). XBOX360_ONE_FLOAT10=0: apart.
-    static const bool one_float10 = !(std::getenv("XBOX360_ONE_FLOAT10") && std::getenv("XBOX360_ONE_FLOAT10")[0] == '0');
+    static const bool one_float10 = !(test_env("XBOX360_ONE_FLOAT10") && test_env("XBOX360_ONE_FLOAT10")[0] == '0');
     if (format == 0xc && one_float10) format = 3;
     const u64 key = target_key(depth, base, pitch, msaa, format);
     auto found = targets.find(key);
@@ -2746,15 +2747,15 @@ struct clock_point_holder {
 };
 // XBOX360_RENDER_TIMES set: each job's phases timed, summed and printed every 500 jobs.
 struct job_times {
-    bool on = std::getenv("XBOX360_RENDER_TIMES") != nullptr;
-    bool empty = on && std::getenv("XBOX360_RENDER_TIMES")[0] == '2';
-    bool each = on && std::getenv("XBOX360_RENDER_TIMES")[0] == '3';
+    bool on = test_env("XBOX360_RENDER_TIMES") != nullptr;
+    bool empty = on && test_env("XBOX360_RENDER_TIMES")[0] == '2';
+    bool each = on && test_env("XBOX360_RENDER_TIMES")[0] == '3';
     // =4: a timestamp at each end of a batch only (one after every command splits each render pass
     // on a tiling GPU, Apple's, and the time measured is mostly that): the GPU's busy time.
     // =5: as 4, and a timestamp wherever the work changes kind with no pass open: the GPU's time by
     // kind (passes by their targets, EDRAM copies, readbacks, encodes, decodes).
-    bool phases = on && std::getenv("XBOX360_RENDER_TIMES")[0] == '5';
-    bool whole = on && (std::getenv("XBOX360_RENDER_TIMES")[0] == '4' || phases);
+    bool phases = on && test_env("XBOX360_RENDER_TIMES")[0] == '5';
+    bool whole = on && (test_env("XBOX360_RENDER_TIMES")[0] == '4' || phases);
     // A replay repeating its dump (XBOX360_REPLAY_REPEAT): reported once a pass, not every 500 jobs.
     bool quiet{};
     std::array<double, 8> phase_ms{};
@@ -3023,7 +3024,7 @@ VkPipeline xenos_renderer::copy_pipeline(bool depth, u32 msaa, VkFormat format, 
     gi.renderPass = pass;
     VkPipeline p{};
     // XBOX360_STENCIL_BY_BITS, a test: 2 takes the export's pipelines as refused, 3 as made but null.
-    static const char refuse_export = std::getenv("XBOX360_STENCIL_BY_BITS") ? std::getenv("XBOX360_STENCIL_BY_BITS")[0] : '\0';
+    static const char refuse_export = test_env("XBOX360_STENCIL_BY_BITS") ? test_env("XBOX360_STENCIL_BY_BITS")[0] : '\0';
     const bool refuse = depth && !by_bits && (refuse_export == '2' || refuse_export == '3');
     const VkResult r = refuse ? refuse_export == '2' ? VK_ERROR_UNKNOWN : VK_SUCCESS : vkCreateGraphicsPipelines(device, pipeline_cache, 1, &gi, nullptr, &p);
     // (A success and no pipeline is a refusal too: by all signs what Intel's driver on Windows answers for the export's.)
@@ -3485,7 +3486,7 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
     // tiles each draw had been ~9% of the render thread at BioShock Infinite's title screen (its
     // shadow targets 8192 rows tall, 7,000 tiles a draw).
     // XBOX360_DEBUG_FULL_SYNC=1 (a debugging aid): every sync walks its tiles.
-    static const bool full_sync = std::getenv("XBOX360_DEBUG_FULL_SYNC") != nullptr;
+    static const bool full_sync = test_env("XBOX360_DEBUG_FULL_SYNC") != nullptr;
     if (!full_sync && t.synced_at == edram_generation && x0 >= t.synced_x0 && y0 >= t.synced_y0 && x1 <= t.synced_x1 && y1 <= t.synced_y1) return;
     // Tiles owed a trip through a view's surface (edram_owed): one written whole here owes nothing; else the trip first.
     if (edram_owed_tiles && !settling_owed) {
@@ -3513,7 +3514,7 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
     // Sources whose bits go into this target in another encoding: colour_recode's code.
     std::map<u64, u32> recoded;
     // XBOX360_SYNC_TILES=1: each sync's tiles by source, copied and not carried over.
-    static const bool tiles_log = std::getenv("XBOX360_SYNC_TILES") != nullptr;
+    static const bool tiles_log = test_env("XBOX360_SYNC_TILES") != nullptr;
     std::map<u64, std::pair<u32, u32>> tile_counts;
     const VkImageAspectFlags aspect = t.depth ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
     for (u32 ty = static_cast<u32>(y0) / th; ty * th < static_cast<u32>(y1); ++ty)
@@ -3590,7 +3591,7 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
                                  t.base, t.pitch, t.msaa, t.format, t.width, t.height);
                 if (tiles_log) ++tile_counts[from].second;
                 // XBOX360_SYNC_LOG: each pair of targets once, with the cause.
-                static const bool log = std::getenv("XBOX360_SYNC_LOG") != nullptr;
+                static const bool log = test_env("XBOX360_SYNC_LOG") != nullptr;
                 static std::set<std::pair<u64, u64>> logged;
                 if (log && logged.emplace(from, t.key).second)
                     std::fprintf(stderr, "[xenos sync] not carried over (cause %u): %s base %u pitch %u msaa %u format %u %ux%u -> %s base %u pitch %u msaa %u format %u %ux%u\n",
@@ -3626,7 +3627,7 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
                     report_unmodelled("xenos renderer", "EDRAM depth and colour bits carried over from a tile the source's width ends inside: the "
                                                         "tile's other half (exchanged between depth and colour) lies beyond the source's image, its "
                                                         "samples not held (read clamped to the image's edge; the value: the source's width)", u.width);
-                static const bool log = std::getenv("XBOX360_SYNC_LOG") != nullptr;
+                static const bool log = test_env("XBOX360_SYNC_LOG") != nullptr;
                 static std::set<std::pair<u64, u64>> logged;
                 if (log && logged.emplace(from, t.key).second)
                     std::fprintf(stderr, "[xenos sync] %s carried over (cause %u): %s base %u pitch %u msaa %u format %u %ux%u -> base %u pitch %u msaa %u format %u %ux%u\n",
@@ -3720,10 +3721,10 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
         for (const auto &[from, list] : copies) regions += static_cast<u32>(list.size());
         const u32 from_pitch = targets.find(copies.begin()->first)->second.pitch;
         // XBOX360_SYNC_LOG=n: the first n syncs of 64 regions or more, and the draws that made them.
-        static long sync_log = std::getenv("XBOX360_SYNC_LOG") ? std::atol(std::getenv("XBOX360_SYNC_LOG")) : 0;
+        static long sync_log = test_env("XBOX360_SYNC_LOG") ? std::atol(test_env("XBOX360_SYNC_LOG")) : 0;
         // XBOX360_SYNC_AFTER_DUMP=n: every sync (of any size) once a draw marked for a target dump has
         // been recorded (XBOX360_TARGET_DUMP, XBOX360_DUMP_VS, XBOX360_ZPD_DUMP), the next n of them.
-        static long after_dump = std::getenv("XBOX360_SYNC_AFTER_DUMP") ? std::atol(std::getenv("XBOX360_SYNC_AFTER_DUMP")) : 0;
+        static long after_dump = test_env("XBOX360_SYNC_AFTER_DUMP") ? std::atol(test_env("XBOX360_SYNC_AFTER_DUMP")) : 0;
         const bool after = after_dump > 0 && dump_recorded;
         if (after) --after_dump;
         if ((sync_log > 0 && regions >= 64) || after) {
@@ -3754,7 +3755,7 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
                                                     : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     // Many regions: drawn in one pass, each pixel (each sample) read from its source's place.
     // XBOX360_EDRAM_BLITS=1: copied a region at a time always.
-    static const bool blits = std::getenv("XBOX360_EDRAM_BLITS") != nullptr;
+    static const bool blits = test_env("XBOX360_EDRAM_BLITS") != nullptr;
     u32 total = 0;
     for (const auto &[from, regions] : copies) total += static_cast<u32>(regions.size());
     // (What it could not do is said, the first 20 times: "it could not be done" alone told nobody why, on Intel's driver for Windows.)
@@ -4031,7 +4032,7 @@ VkShaderModule xenos_renderer::shader_module(const X::shader &s, u32 interpolato
     if (s.pixel && (depth_export & EARLY_TESTS) && !code.empty()) early_tests(code);
     // XBOX360_SPIRV_DUMP=folder[,hash] (a debugging aid): each translated shader (or the one of that hash) written as
     // folder/<hash>.spv, to read with spirv-dis or spirv-cross.
-    if (static const char *dump = std::getenv("XBOX360_SPIRV_DUMP"); dump && !code.empty()) {
+    if (static const char *dump = test_env("XBOX360_SPIRV_DUMP"); dump && !code.empty()) {
         const char *comma = std::strchr(dump, ',');
         const std::string folder(dump, comma ? static_cast<size_t>(comma - dump) : std::strlen(dump));
         if (!comma || std::strtoull(comma + 1, nullptr, 16) == s.hash) {
@@ -4057,7 +4058,7 @@ VkShaderModule xenos_renderer::shader_module(const X::shader &s, u32 interpolato
 // XBOX360_DEBUG_NO_ZCLIP=1 (a debugging aid): every draw's depth clamped rather than clipped, as with
 // PA_CL_CLIP_CNTL's CLIP_DISABLE.
 static bool debug_no_zclip() {
-    static const bool on = std::getenv("XBOX360_DEBUG_NO_ZCLIP") != nullptr;
+    static const bool on = test_env("XBOX360_DEBUG_NO_ZCLIP") != nullptr;
     return on;
 }
 
@@ -4101,7 +4102,7 @@ xenos_renderer::recipe xenos_renderer::recipe_of(const X::render_command &c, u32
         }
     // XBOX360_PS_PROBE (a debugging aid, xenos_shader_spirv.cpp): the probed pixel shader's draws unblended, so a
     // target dump shows the register itself, not it blended over what was there.
-    static const u64 probed = std::getenv("XBOX360_PS_PROBE") ? std::strtoull(std::getenv("XBOX360_PS_PROBE"), nullptr, 16) : 0;
+    static const u64 probed = test_env("XBOX360_PS_PROBE") ? std::strtoull(test_env("XBOX360_PS_PROBE"), nullptr, 16) : 0;
     if (probed && c.ps && c.ps->hash == probed)
         for (u32 i = 0; i < 4; ++i)
             if ((c.color_targets() >> i) & 1) r.blend[i] = 0x00010001;
@@ -4140,7 +4141,7 @@ xenos_renderer::recipe xenos_renderer::recipe_of(const X::render_command &c, u32
     if (tests_early && early_possible(r.depth_export, r.mode, c.ps->kills) && !(c.reg(CTX::RB_COLORCONTROL) & 8)) r.depth_export |= EARLY_TESTS;
     // The conversion each slot the pixel shader samples needs, for its module's fetches (xenos_fetch_result's `known`).
     // XBOX360_FETCH_CODES=0 (a test switch): none named, each fetch takes the draw's.
-    static const bool named = !(std::getenv("XBOX360_FETCH_CODES") && std::getenv("XBOX360_FETCH_CODES")[0] == '0');
+    static const bool named = !(test_env("XBOX360_FETCH_CODES") && test_env("XBOX360_FETCH_CODES")[0] == '0');
     u32 sampled = 0;
     for (u32 m = c.ps->fetch_slots; m; m &= m - 1, ++sampled) {
         const u32 *f = &c.fetch[6 * static_cast<u32>(std::countr_zero(m))];
@@ -4161,7 +4162,7 @@ xenos_renderer::recipe xenos_renderer::recipe_of(const X::render_command &c, u32
     }
     // What the draw's boolean constants turn off, left out of its shaders. The chip jumps over it: every material of a game's one
     // large shader had run the parts of all the others and dropped them. XBOX360_GUARDS=0 (a test switch): so still.
-    static const bool by_guards = !(std::getenv("XBOX360_GUARDS") && std::getenv("XBOX360_GUARDS")[0] == '0');
+    static const bool by_guards = !(test_env("XBOX360_GUARDS") && test_env("XBOX360_GUARDS")[0] == '0');
     if (by_guards && !(c.vs->program.guards.empty() && c.ps->program.guards.empty()))
         r.depth_export |= GUARDS_KNOWN, r.vs_guards = c.vs_met, r.ps_guards = c.ps_met;
     if (c.ps->program.exports_depth && !(export_mode & 1))
@@ -4177,7 +4178,7 @@ xenos_renderer::recipe xenos_renderer::recipe_of(const X::render_command &c, u32
 
 int xenos_renderer::general_mode() {
     static const int mode = [] {
-        const char *e = std::getenv("XBOX360_GENERAL");
+        const char *e = test_env("XBOX360_GENERAL");
         return e ? std::atoi(e) : 1;
     }();
     return mode;
@@ -4492,7 +4493,7 @@ struct interp_push_block {
 
 bool xenos_renderer::interp_setup() {
     // XBOX360_INTERP_DYNAMIC=0: every state baked, a pipeline each.
-    static const char *dynamic = std::getenv("XBOX360_INTERP_DYNAMIC");
+    static const char *dynamic = test_env("XBOX360_INTERP_DYNAMIC");
     interp_dynamic = INTERP_BUILT_AHEAD && vk->dynamic_topology && !(dynamic && *dynamic == '0');
     // Its shaders ask a subgroup whether any of it still runs a step (vote). Where the device has no such question in both stages each
     // invocation asks itself: slower, the steps then its own, and as right.
@@ -4782,7 +4783,7 @@ xenos_renderer::fixed_state xenos_renderer::fixed_state_of(const recipe &r, u32 
     // the shadow maps' leftovers sharing its EDRAM (mostly the nearest depth), ~90% of the queries
     // counted none, and what they stood for went undrawn: the boat ride's heads among them.
     // XBOX360_RECT_CULL=1 (a bisecting aid): culled by the register, as before 2026-12-10.
-    static const bool rect_cull = std::getenv("XBOX360_RECT_CULL") != nullptr;
+    static const bool rect_cull = test_env("XBOX360_RECT_CULL") != nullptr;
     if (prim == 8 && !rect_cull) raster.cullMode = VK_CULL_MODE_NONE;
     raster.frontFace = (mode & 4) ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
     // Clipping off (mode bit 4, recipe_of): depth clamped per fragment and nothing clipped at the near
@@ -4795,7 +4796,7 @@ xenos_renderer::fixed_state xenos_renderer::fixed_state_of(const recipe &r, u32 
     depth_stencil.depthTestEnable = (depth & 2) != 0;
     // XBOX360_DEBUG_UNTESTED_EMPTY=1 (a bisecting aid): draws that write neither colour nor depth (an
     // occlusion query's box) drawn with no depth test, whether a query counts none for its test.
-    static const bool untested_empty = std::getenv("XBOX360_DEBUG_UNTESTED_EMPTY") != nullptr;
+    static const bool untested_empty = test_env("XBOX360_DEBUG_UNTESTED_EMPTY") != nullptr;
     if (untested_empty && !(depth & 4) && !(mask & 0xffff)) depth_stencil.depthTestEnable = VK_FALSE;
     depth_stencil.depthWriteEnable = (depth & 2) && (depth & 4);
     depth_stencil.depthCompareOp = static_cast<VkCompareOp>((depth >> 4) & 7);
@@ -4803,7 +4804,7 @@ xenos_renderer::fixed_state xenos_renderer::fixed_state_of(const recipe &r, u32 
     // exactly `control` given z function `function` (0-7) instead.
     static const auto zfunc_override = [] {
         std::pair<u32, int> o{0, -1};
-        if (const char *v = std::getenv("XBOX360_DEBUG_ZFUNC")) {
+        if (const char *v = test_env("XBOX360_DEBUG_ZFUNC")) {
             unsigned control = 0;
             int function = -1;
             if (std::sscanf(v, "%x:%d", &control, &function) == 2) o = {control, function & 7};
@@ -4961,7 +4962,7 @@ VkPipeline xenos_renderer::make_pipeline(const recipe &r, VkShaderModule vs, VkS
     VkPipeline p{};
     if (vkCreateGraphicsPipelines(device, cache, 1, &gi, nullptr, &p) != VK_SUCCESS || !p) return VK_NULL_HANDLE;
     // XBOX360_SHADER_ISA=folder (with VK_AMD_shader_info): each pipeline's shaders' statistics and disassembly, by hash.
-    static const char *isa = std::getenv("XBOX360_SHADER_ISA");
+    static const char *isa = test_env("XBOX360_SHADER_ISA");
     static const auto info = isa ? reinterpret_cast<PFN_vkGetShaderInfoAMD>(vkGetDeviceProcAddr(device, "vkGetShaderInfoAMD")) : nullptr;
     if (info)
         for (const VkShaderStageFlagBits stage : {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT}) {
@@ -5264,7 +5265,7 @@ void xenos_renderer::trim_textures() {
 // 8:8:8:8 target's red, green and blue (its alpha beside it, a PGM); a 32-bit float target's value
 // as grey (0 to 1).
 void xenos_renderer::dump_resolve(const readback &c, const u32 *pixels) {
-    static const char *folder = std::getenv("XBOX360_RESOLVE_DUMP");
+    static const char *folder = test_env("XBOX360_RESOLVE_DUMP");
     if (!folder) return;
     const bool is_float = c.is_float;
     char path[512];
@@ -5304,7 +5305,7 @@ void xenos_renderer::dump_resolve(const readback &c, const u32 *pixels) {
 // XBOX360_RESOLVE_DUMP: a 64-bit target's traced resolve as a PPM of its red, green and blue (each
 // half times the resolve's 2^bias, 0 to 1), its alpha beside it as a PGM.
 void xenos_renderer::dump_wide_resolve(const readback &c, const u16 *halves, float scale) {
-    static const char *folder = std::getenv("XBOX360_RESOLVE_DUMP");
+    static const char *folder = test_env("XBOX360_RESOLVE_DUMP");
     if (!folder) return;
     char path[512];
     std::snprintf(path, sizeof path, "%s/r%05u_%08x_%ux%u_at%u_%u_f16.ppm", folder, dumped_resolves++, c.address, c.rect_w, c.rect_h,
@@ -5355,7 +5356,7 @@ u32 xenos_renderer::store_encoded(const readback &r, u8 *out, const u8 *check) {
     if (!r.rect_w || !r.rect_h) return 0;
     // XBOX360_ENCODE_SKIPS=1: each resolve whose rectangle's texels were not all stored (outside the
     // range read back, or past its extent), its first 300.
-    static const bool count_skips = std::getenv("XBOX360_ENCODE_SKIPS") != nullptr;
+    static const bool count_skips = test_env("XBOX360_ENCODE_SKIPS") != nullptr;
     u64 skipped_range = 0, skipped_limit = 0;
     const auto report_skips = [&] {
         static u32 reported = 0;
@@ -5498,11 +5499,11 @@ void xenos_renderer::dump_targets(VkCommandBuffer cb, in_flight &slot, u32 draw,
 // range printed; d<draw>_depth.f32 its values), d<draw>_stencil.pgm (as stored), d<draw>_colour.ppm.
 // XBOX360_TARGET_DUMP_RECT=x0,y0,x1,y1: every file cropped to that rectangle (to dump each of many draws).
 void xenos_renderer::write_dumps(in_flight &slot) {
-    const char *e = std::getenv("XBOX360_TARGET_DUMP");
+    const char *e = test_env("XBOX360_TARGET_DUMP");
     const std::string folder = e ? std::string(e, std::strcspn(e, ",")) : std::string(".");
     static const std::array<u32, 4> rect = [] {
         std::array<u32, 4> r{0, 0, ~0u, ~0u};
-        if (const char *c = std::getenv("XBOX360_TARGET_DUMP_RECT"))
+        if (const char *c = test_env("XBOX360_TARGET_DUMP_RECT"))
             for (u32 i = 0; i < 4 && *c; ++i) {
                 char *end{};
                 r[i] = static_cast<u32>(std::strtoul(c, &end, 10));
@@ -5881,7 +5882,7 @@ void xenos_renderer::retire(in_flight &slot) {
     // Its fence (waited for if it has not passed), then its resolves into their destinations'
     // layout (tiled, the rectangle at its own place: Xenia's rule) and into RAM, then what it made.
     render_jitter();
-    static const long memory_every = std::getenv("XBOX360_RENDER_MEMORY") ? std::max(1l, std::atol(std::getenv("XBOX360_RENDER_MEMORY"))) : 0;
+    static const long memory_every = test_env("XBOX360_RENDER_MEMORY") ? std::max(1l, std::atol(test_env("XBOX360_RENDER_MEMORY"))) : 0;
     const auto t0 = job_times::clock::now();
     if (memory_every && t0 - memory_said >= std::chrono::seconds(memory_every)) memory_said = t0, say_memory("now");
     await_submitted(slot.handed, UINT64_MAX);
@@ -6365,7 +6366,7 @@ void xenos_renderer::retire(in_flight &slot) {
                 ++v.second;
             }
         }
-        static FILE *log = [] { const char *p = std::getenv("XBOX360_BATCH_LOG"); return p ? std::fopen(p, "w") : nullptr; }();
+        static FILE *log = [] { const char *p = test_env("XBOX360_BATCH_LOG"); return p ? std::fopen(p, "w") : nullptr; }();
         if (log) {
             const auto &m = slot.makeup;
             std::fprintf(log, "%.4f %.4f %u %u %u %u %u %u %u %u %u %llu\n", d(0, 1), d(0, k + 1), m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], slot.parts,
@@ -6380,7 +6381,7 @@ void xenos_renderer::retire(in_flight &slot) {
             times.batches_gpu += d(0, slot.kinds.size() + 1);
             gpu_busy_ns.fetch_add(static_cast<u64>(d(0, slot.kinds.size() + 1) * 1e6), std::memory_order_relaxed);
             // XBOX360_BATCH_LOG=path: each batch's GPU time and makeup, a line each.
-            static FILE *log = [] { const char *p = std::getenv("XBOX360_BATCH_LOG"); return p ? std::fopen(p, "w") : nullptr; }();
+            static FILE *log = [] { const char *p = test_env("XBOX360_BATCH_LOG"); return p ? std::fopen(p, "w") : nullptr; }();
             if (log) {
                 const auto &k = slot.makeup;
                 std::fprintf(log, "%.4f %.4f %u %u %u %u %u %u %u %u %u %llu\n", d(0, 1), d(0, slot.kinds.size() + 1), k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7],
@@ -6459,7 +6460,7 @@ bool xenos_renderer::parts_written(u64 serial, u32 begin, u32 end, u32 pitch, u3
     // here means nothing as this texture's texels, and the image keeps what it had there. Rise of the Tomb Raider's shadow atlas,
     // 1024x1024, a few tiles of 256x256 resolved into it each picture where a surface of 1280 had been: all of it decoded, and that
     // surface converted for it. Nothing of this one's since: all of it (it may be read so on purpose). XBOX360_PARTS_OVER=0: always.
-    static const bool over = !(std::getenv("XBOX360_PARTS_OVER") && std::getenv("XBOX360_PARTS_OVER")[0] == '0');
+    static const bool over = !(test_env("XBOX360_PARTS_OVER") && test_env("XBOX360_PARTS_OVER")[0] == '0');
     std::vector<std::pair<u32, u32>> own; // the bytes from the first to the last tile of each newer write of this one's
     for (auto w = range_writes.rbegin(); w != range_writes.rend() && w->serial > serial; ++w) {
         if (w->begin >= end || w->end <= begin) continue;
@@ -6673,9 +6674,9 @@ void xenos_renderer::settle_samples(in_flight &slot) {
     }
     // XBOX360_ZPD_COUNTS=n[,frame]: the first n blocks written (-1 all; from that frame on), with the
     // samples since the one before (CPU path: not with XBOX360_ZPD_ON_GPU=1).
-    static long shown = std::getenv("XBOX360_ZPD_COUNTS") ? std::atol(std::getenv("XBOX360_ZPD_COUNTS")) : 0;
+    static long shown = test_env("XBOX360_ZPD_COUNTS") ? std::atol(test_env("XBOX360_ZPD_COUNTS")) : 0;
     static const u32 shown_from = [] {
-        const char *e = std::getenv("XBOX360_ZPD_COUNTS");
+        const char *e = test_env("XBOX360_ZPD_COUNTS");
         const char *comma = e ? std::strchr(e, ',') : nullptr;
         return comma ? static_cast<u32>(std::strtoul(comma + 1, nullptr, 0)) : 0u;
     }();
@@ -6688,7 +6689,7 @@ void xenos_renderer::settle_samples(in_flight &slot) {
         gpu_counts = static_cast<const u64 *>(slot.zpd_results.mapped) + std::max<u32>(slot.zpd_queries, 1);
     }
     // XBOX360_ZPD_EACH=n (a debugging aid): the first n counted draws' own samples (CPU path).
-    static long each = std::getenv("XBOX360_ZPD_EACH") ? std::atol(std::getenv("XBOX360_ZPD_EACH")) : 0;
+    static long each = test_env("XBOX360_ZPD_EACH") ? std::atol(test_env("XBOX360_ZPD_EACH")) : 0;
     for (const auto &s : slot.zpd) {
         if (!s.write) {
             zpass_count += samples[s.query];
@@ -6772,8 +6773,8 @@ void xenos_renderer::settle_samples(in_flight &slot) {
 // the stores, and before the first where the block was looked at, to widen the window a reader or a writer could fall into. With `seen`, the block as just read: each store only where those
 // words still stand; false, and the rest left, at the first that do not.
 bool xenos_renderer::write_count_block(u32 at, const u32 (&w)[8], const std::array<u32, 8> *seen, zpd_reused *reused) {
-    static const bool wordwise = std::getenv("XBOX360_ZPD_WORDWISE") != nullptr;
-    static const long delay_us = std::getenv("XBOX360_ZPD_DELAY_US") ? std::atol(std::getenv("XBOX360_ZPD_DELAY_US")) : 0;
+    static const bool wordwise = test_env("XBOX360_ZPD_WORDWISE") != nullptr;
+    static const long delay_us = test_env("XBOX360_ZPD_DELAY_US") ? std::atol(test_env("XBOX360_ZPD_DELAY_US")) : 0;
     const auto pause = [] {
         if (delay_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(delay_us));
     };
@@ -7124,7 +7125,7 @@ bool xenos_renderer::release_kept(u32 begin, u32 end, u32 &out_begin, u32 &out_e
     // after that one are not waited for (XBOX360_RELEASE_WAIT_ALL=1: every batch, as before 2026-12-15: Rise of the Tomb
     // Raider's CPU writes each frame's data over the last one's resolves, and waited ~35 ms a time, 50 times a second).
     // With encodes put off, every batch: they go in a submission of their own, in the next slot.
-    static const bool wait_all = std::getenv("XBOX360_RELEASE_WAIT_ALL") && std::getenv("XBOX360_RELEASE_WAIT_ALL")[0] == '1';
+    static const bool wait_all = test_env("XBOX360_RELEASE_WAIT_ALL") && test_env("XBOX360_RELEASE_WAIT_ALL")[0] == '1';
     bool put_off = false;
     u64 writer = 0;
     for (const auto &[base, m] : memories)
@@ -7168,7 +7169,7 @@ bool xenos_renderer::release_kept(u32 begin, u32 end, u32 &out_begin, u32 &out_e
             X::check_renderer_store(base, base + m.size, m.recorded, "a kept resolve's release");
             // XBOX360_STORE_CHECK: the bytes it changes on pages not trapped as kept, where RAM's
             // bytes may be newer than the copy's (the CPU's, since the copy captured or read them back).
-            static const bool store_check = std::getenv("XBOX360_STORE_CHECK") != nullptr;
+            static const bool store_check = test_env("XBOX360_STORE_CHECK") != nullptr;
             const auto page_taken = [&](u32 copy, u32 at) {
                 const std::lock_guard held(kept_lock);
                 const auto k = kept_copies.find(copy);
@@ -7287,7 +7288,7 @@ void xenos_renderer::programs_found(std::vector<X::found_program> &&found, bool 
             if (open_states) early.all[early.to_build.back().outputs].push_back(early.to_build.back());
             early.fresh.store(true, std::memory_order_release);
             // (XBOX360_PIPELINE_TIMES=1)
-            static const bool each = std::getenv("XBOX360_PIPELINE_TIMES") != nullptr;
+            static const bool each = test_env("XBOX360_PIPELINE_TIMES") != nullptr;
             if (each) {
                 char stamp[16];
                 wall_stamp(stamp);
@@ -7531,7 +7532,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     in_flight &slot = slots[next_slot];
     if (slot.used) retire(slot);
     if (!helpers) {
-        const char *n = std::getenv("XBOX360_DECODE_THREADS");
+        const char *n = test_env("XBOX360_DECODE_THREADS");
         helpers = std::make_shared<texel_helpers>(n ? std::min<u32>(static_cast<u32>(std::strtoul(n, nullptr, 10)), 8) : std::thread::hardware_concurrency() >= 8 ? 2 : 0);
     }
     const auto t1 = job_times::clock::now();
@@ -7757,14 +7758,14 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     std::unordered_map<u32, size_t> picture_at;
     std::map<std::tuple<u32, u32, size_t>, VkImageView> crops;
     // XBOX360_PARTIAL_DECODES=0: a kept decode written over in part is made anew whole, as before.
-    static const bool partial_decodes = !(std::getenv("XBOX360_PARTIAL_DECODES") && std::getenv("XBOX360_PARTIAL_DECODES")[0] == '0');
+    static const bool partial_decodes = !(test_env("XBOX360_PARTIAL_DECODES") && test_env("XBOX360_PARTIAL_DECODES")[0] == '0');
     // The decodes kept from earlier batches: those whose copy has been written again (or is gone) dropped, then the
     // least recently used past the budget, freed with this batch.
     if (!decode_cache.empty()) {
         for (auto it = decode_cache.begin(); it != decode_cache.end();) {
             const auto m = memories.find(std::get<0>(it->first));
             static const bool range_keys = [] {
-                const char *v = std::getenv("XBOX360_RANGE_KEYS");
+                const char *v = test_env("XBOX360_RANGE_KEYS");
                 return !v || v[0] != '0';
             }();
             // (Only the writes since it was last looked at: every batch looks at every decode kept.)
@@ -7802,7 +7803,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     // surface, and no texture is decoded from the copies between the two. (Far Cry 3 resolves its 7e3 scene into 2:10:10:10 by value and,
     // at once, by its bits, into one address.) XBOX360_DEAD_RESOLVES=0: converted.
     const auto overwritten_next = [&](size_t n) {
-        static const bool on = !(std::getenv("XBOX360_DEAD_RESOLVES") && std::getenv("XBOX360_DEAD_RESOLVES")[0] == '0');
+        static const bool on = !(test_env("XBOX360_DEAD_RESOLVES") && test_env("XBOX360_DEAD_RESOLVES")[0] == '0');
         if (!on || n + 1 >= commands.size() || !decodes[n + 1].empty()) return false;
         const auto &a = commands[n], &b = commands[n + 1];
         const u32 info = a.reg(CTX::RB_COPY_DEST_INFO), next = b.reg(CTX::RB_COPY_DEST_INFO);
@@ -8121,7 +8122,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 }
                 // XBOX360_RANGE_KEYS=0: by the copy's write serial, as before.
                 static const bool range_keys = [] {
-                    const char *v = std::getenv("XBOX360_RANGE_KEYS");
+                    const char *v = test_env("XBOX360_RANGE_KEYS");
                     return !v || v[0] != '0';
                 }();
                 const auto key = std::make_tuple(home_base, range_keys ? range_version(address, texture_end) : home->written, address,
@@ -8176,7 +8177,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     }
                 }
                 // (XBOX360_DECODE_DUMP reads the staging buffer.)
-                static const bool dumping = std::getenv("XBOX360_DECODE_DUMP") != nullptr;
+                static const bool dumping = test_env("XBOX360_DECODE_DUMP") != nullptr;
                 d.direct = direct_decodes && !dumping && storable(host, image_format);
                 if (!make_image(width, rows, host, VK_SAMPLE_COUNT_1_BIT,
                                 VK_IMAGE_USAGE_SAMPLED_BIT | (d.direct ? VK_IMAGE_USAGE_STORAGE_BIT : VK_IMAGE_USAGE_TRANSFER_DST_BIT) |
@@ -8281,7 +8282,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 bound.binding[slot] = in_order(slot, used++);
                 decodes[home->made_at == SIZE_MAX ? 0 : home->made_at + 1].push_back(d);
                 // XBOX360_DECODE_LOG=address (a debugging aid): each decode of the texture there from a GPU copy, as planned.
-                if (static const char *log_at = std::getenv("XBOX360_DECODE_LOG"); log_at && std::strtoul(log_at, nullptr, 16) == address)
+                if (static const char *log_at = test_env("XBOX360_DECODE_LOG"); log_at && std::strtoul(log_at, nullptr, 16) == address)
                     std::fprintf(stderr, "[xenos decode log] batch %llu: command %zu reads %08x (format %u %ux%u endian %u) from the copy at %08x+%x "
                                          "written %llu, decoded before command %zu\n",
                                  static_cast<unsigned long long>(batch_number), n, address, tf, width, height, (f[1] >> 6) & 3, home_base, home->size,
@@ -8716,14 +8717,14 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 vmaFlushAllocation(allocator, filled, 0, VK_WHOLE_SIZE);
             };
             // (The debugging aids below read the texels: made at once for them.)
-            static const bool looked_at = std::getenv("XBOX360_TEXTURE_DUMP") || std::getenv("XBOX360_MIP_CHECK");
+            static const bool looked_at = test_env("XBOX360_TEXTURE_DUMP") || test_env("XBOX360_MIP_CHECK");
             if (looked_at) fill();
             else helpers->put(fill);
             // XBOX360_TEXTURE_DUMP=address[,address...] (a debugging aid): that texture's decoded base
             // (its faces or slices stacked), its host texels as they are, written to
             // texture_<address>_<width>x<rows>_<bytes a texel>.raw in the current folder; `cubes`
             // among them: every cube map, each time it is decoded.
-            if (static const char *dump = std::getenv("XBOX360_TEXTURE_DUMP"); dump) {
+            if (static const char *dump = test_env("XBOX360_TEXTURE_DUMP"); dump) {
                 char name[96];
                 std::snprintf(name, sizeof name, "%08x", f[1] & ~0xfffu);
                 if (std::strstr(dump, name) || (cube && std::strstr(dump, "cubes"))) {
@@ -8737,7 +8738,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             }
             // XBOX360_MIP_CHECK=1: a small texture whose base sits in its packed tail, its level 1 there (the
             // same surface) against a 2x2 box of the base at its place (the first 30).
-            if (static const bool mip_check = std::getenv("XBOX360_MIP_CHECK") != nullptr;
+            if (static const bool mip_check = test_env("XBOX360_MIP_CHECK") != nullptr;
                 mip_check && (base_x || base_y) && ((f[4] >> 6) & 0xf) >= 1 && host == VK_FORMAT_R8G8B8A8_UNORM && faces == 1) {
                 static u32 checked = 0;
                 u32 x1 = 0, y1 = 0;
@@ -8765,7 +8766,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             // level before, as a mean difference a channel (0-255), the first 60 textures with levels:
             // a level read from the wrong place (another level, or none) differs far more than a
             // filtered one.
-            if (static const bool mip_check = std::getenv("XBOX360_MIP_CHECK") != nullptr; mip_check && mip_count && host == VK_FORMAT_R8G8B8A8_UNORM) {
+            if (static const bool mip_check = test_env("XBOX360_MIP_CHECK") != nullptr; mip_check && mip_count && host == VK_FORMAT_R8G8B8A8_UNORM) {
                 static u32 checked = 0, layered = 0;
                 if (const u32 k = faces > 1 ? 0 : checked++; faces > 1 ? layered++ < 30 : k < 40 || (k >= 1000 && k < 1030) || (k >= 3000 && k < 3030)) {
                     std::string line;
@@ -9097,7 +9098,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         const auto [lo, hi] = place_resolve(memories, dest, need, c.chain, joined);
         const u32 base = static_cast<u32>(lo), size = static_cast<u32>(hi - lo);
         // XBOX360_ENCODE_LOG=address (a debugging aid): each resolve into that destination, how its GPU copy is placed.
-        if (static const char *log_at = std::getenv("XBOX360_ENCODE_LOG"); log_at && std::strtoul(log_at, nullptr, 16) == dest) {
+        if (static const char *log_at = test_env("XBOX360_ENCODE_LOG"); log_at && std::strtoul(log_at, nullptr, 16) == dest) {
             std::fprintf(stderr, "[xenos encode log] batch %llu: resolve into %08x (%u bytes, captured %zu, depth %d, info %08x): chain %d keep %d; copy %08x+%x written %llu; joined:",
                          static_cast<unsigned long long>(batch_number), dest, need, c.memory.empty() ? size_t{0} : c.memory[0].bytes.size(), int(depth),
                          c.reg(CTX::RB_COPY_DEST_INFO), int(c.chain), int(c.keep), base, size, static_cast<unsigned long long>(memory_writes + 1));
@@ -9209,7 +9210,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         if (direct && direct->decoded) push.kind = direct->decoded_kind, push.flags = direct->decoded_flags, push.scale = direct->decoded_scale;
         // XBOX360_DECODE_DUMP's address: a depth resolve into it, its read-out depth (as floats or words) dumped too
         // (numbered from 901000000), with the destination copy's bytes there before the encode (902000000+).
-        if (static const char *dd = std::getenv("XBOX360_DECODE_DUMP"); dd && depth && std::strtoul(dd, nullptr, 16) == dest) {
+        if (static const char *dd = test_env("XBOX360_DECODE_DUMP"); dd && depth && std::strtoul(dd, nullptr, 16) == dest) {
             static u32 depth_dumps = 0;
             const std::string trigger = [&] {
                 const std::string a(dd);
@@ -9295,7 +9296,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             });
             if (reads_picture && !flush_encodes(cb, slot.pool, made, mem, false, dest, u64{dest} + need)) return false;
             // XBOX360_ENCODES_HELD=n (a test's): past n of any kind.
-            static const size_t most = std::getenv("XBOX360_ENCODES_HELD") ? std::strtoul(std::getenv("XBOX360_ENCODES_HELD"), nullptr, 0) : 0;
+            static const size_t most = test_env("XBOX360_ENCODES_HELD") ? std::strtoul(test_env("XBOX360_ENCODES_HELD"), nullptr, 0) : 0;
             // (The parts of one count once.)
             const auto holds = [&](const deferred_encode &e) {
                 if (&e != mem.pending.data() && e.picture && (&e - 1)->picture == e.picture) return false;
@@ -9661,7 +9662,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             bool armed{};
         } decode_dump = [] {
             decode_dump_config c;
-            if (const char *v = std::getenv("XBOX360_DECODE_DUMP")) {
+            if (const char *v = test_env("XBOX360_DECODE_DUMP")) {
                 const std::string a(v);
                 const size_t one = a.find(','), two = one == std::string::npos ? one : a.find(',', one + 1);
                 c.address = static_cast<u32>(std::strtoul(a.c_str(), nullptr, 16));
@@ -10226,9 +10227,9 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             // The owner's image holds more than EDRAM's words (7e3 as half floats, 8:8:8:8 gamma as 16 bits linear): the trip into the
             // surface and back, which leaves it EDRAM's words, is owed (edram_owed). XBOX360_VIEWS_UNROUNDED=1, a test: not made at
             // all, and the owner keeps what its image holds.
-            static const bool unrounded = std::getenv("XBOX360_VIEWS_UNROUNDED") != nullptr;
-            static const bool through_on = !(std::getenv("XBOX360_RESOLVE_THROUGH") && std::getenv("XBOX360_RESOLVE_THROUGH")[0] == '0');
-            static const bool through_unkept = std::getenv("XBOX360_DIRECT_RESOLVES") && std::getenv("XBOX360_DIRECT_RESOLVES")[0] == '3';
+            static const bool unrounded = test_env("XBOX360_VIEWS_UNROUNDED") != nullptr;
+            static const bool through_on = !(test_env("XBOX360_RESOLVE_THROUGH") && test_env("XBOX360_RESOLVE_THROUGH")[0] == '0');
+            static const bool through_unkept = test_env("XBOX360_DIRECT_RESOLVES") && test_env("XBOX360_DIRECT_RESOLVES")[0] == '3';
             view_tiles.clear();
             if (resolve_views && t && c.copy && !c.clear_color && !wide_target(false, t->format) && c.rect_w && c.rect_h && c.rect_x + c.rect_w <= t->width &&
                 c.rect_y + c.rect_h <= t->height) {
@@ -10261,7 +10262,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 if (view_of) {
                     view_code = colour_recode(*view_of, *t);
                     if (!view_code && edram_owed_tiles && std::any_of(view_tiles.begin(), view_tiles.end(), [&](u32 k) { return edram_owed[k] != 0; })) {
-                        static const bool rounds_on = !(std::getenv("XBOX360_VIEW_ROUNDS") && std::getenv("XBOX360_VIEW_ROUNDS")[0] == '0');
+                        static const bool rounds_on = !(test_env("XBOX360_VIEW_ROUNDS") && test_env("XBOX360_VIEW_ROUNDS")[0] == '0');
                         view_rounds = rounds_on && word_kind(*view_of) == 2 && word_kind(*t) == 2 &&
                                       std::all_of(view_tiles.begin(), view_tiles.end(), [&](u32 k) { return edram_owed[k] != 0; });
                         if (view_rounds) view_code = 2u | 2u << 4;
@@ -10270,7 +10271,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 }
                 // One with a picture: where the owner's pixels are its own as they are (the same format, one sample each), which
                 // go into the picture from the owner. XBOX360_PICTURE_THROUGH=0: none, the view brought up to date first.
-                static const bool picture_through = !(std::getenv("XBOX360_PICTURE_THROUGH") && std::getenv("XBOX360_PICTURE_THROUGH")[0] == '0');
+                static const bool picture_through = !(test_env("XBOX360_PICTURE_THROUGH") && test_env("XBOX360_PICTURE_THROUGH")[0] == '0');
                 const bool own_picture = c.keep_picture && resolve_pictures[n].img;
                 if (view_of && through_on && direct_resolves && c.gpu_memory && (c.keep || (through_unkept && encoded_readback)) && !c.traced && !verify_encode &&
                     (!own_picture || (picture_through && view_of->img.format == t->img.format && view_of->samples == VK_SAMPLE_COUNT_1_BIT &&
@@ -10281,7 +10282,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     const u32 select = (c.reg(CTX::RB_COPY_CONTROL) >> 4) & 7;
                     const bool multisampled = t->samples != VK_SAMPLE_COUNT_1_BIT;
                     const bool average = multisampled && (select == 6 || (t->samples == VK_SAMPLE_COUNT_2_BIT && select == 4));
-                    static const bool no_average = std::getenv("XBOX360_DIRECT_RESOLVES") && std::getenv("XBOX360_DIRECT_RESOLVES")[0] == '2';
+                    static const bool no_average = test_env("XBOX360_DIRECT_RESOLVES") && test_env("XBOX360_DIRECT_RESOLVES")[0] == '2';
                     if (held && !(average && no_average) && (view_code ? !average || view_rounds : view_of->img.format == f)) through = view_of;
                 }
                 // One whose picture a compute pass writes: the picture from the owner, the bytes from the picture (view_pictures).
@@ -10363,7 +10364,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 };
                 // (XBOX360_DIRECT_RESOLVES=3, a test for replays, which keep none on the GPU: one not kept is read from its target too, the
                 // bytes the GPU made of it brought back.)
-                static const bool depth_unkept_too = std::getenv("XBOX360_DIRECT_RESOLVES") && std::getenv("XBOX360_DIRECT_RESOLVES")[0] == '3';
+                static const bool depth_unkept_too = test_env("XBOX360_DIRECT_RESOLVES") && test_env("XBOX360_DIRECT_RESOLVES")[0] == '3';
                 if (direct_resolves && c.gpu_memory && (c.keep || (depth_unkept_too && encoded_readback)) && !c.traced && !verify_encode &&
                     depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT)
                     if (const VkImageView stencil = stencil_view(*zt)) {
@@ -10607,7 +10608,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             }
             // (XBOX360_DIRECT_RESOLVES=3, a test for replays, which keep none on the GPU: one not kept is read from its target too, the
             // bytes the GPU made of it brought back.)
-            static const bool unkept_too = std::getenv("XBOX360_DIRECT_RESOLVES") && std::getenv("XBOX360_DIRECT_RESOLVES")[0] == '3';
+            static const bool unkept_too = test_env("XBOX360_DIRECT_RESOLVES") && test_env("XBOX360_DIRECT_RESOLVES")[0] == '3';
             if (direct_resolves && c.gpu_memory && (c.keep || (unkept_too && encoded_readback)) && !c.traced && !verify_encode) {
                 // Kept on the GPU: converted from the target itself, no copy of it made first.
                 const u32 select = (c.reg(CTX::RB_COPY_CONTROL) >> 4) & 7;
@@ -10618,7 +10619,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                                 : f == VK_FORMAT_R32G32B32A32_SFLOAT ? 3 : f == VK_FORMAT_R32_SFLOAT ? 4 : f == VK_FORMAT_R32G32_SFLOAT ? 5 : ~0u;
                 // (One sample's picture: the path below makes it.)
                 // XBOX360_DIRECT_RESOLVES=2 (a test): averaged samples left to the host's own resolve, whose rounding differs.
-                static const bool no_average = std::getenv("XBOX360_DIRECT_RESOLVES") && std::getenv("XBOX360_DIRECT_RESOLVES")[0] == '2';
+                static const bool no_average = test_env("XBOX360_DIRECT_RESOLVES") && test_env("XBOX360_DIRECT_RESOLVES")[0] == '2';
                 if (words != ~0u && !pictured && overwritten_next(n)) {
                     direct_source none{};
                     none.dead = true;
@@ -11014,7 +11015,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             // boot in 8-16 of fresh packs). The interpreter's states are few (by colour format,
             // blend, write mask and sample count): ~110 ms each the first time, ~1 ms after (Metal's
             // own cache).
-            static const bool leave_out = INTERP_BUILT_AHEAD || std::getenv("XBOX360_INTERP_LEAVE_OUT") != nullptr;
+            static const bool leave_out = INTERP_BUILT_AHEAD || test_env("XBOX360_INTERP_LEAVE_OUT") != nullptr;
             bool interp_waiting = false;
             own_pipeline = interp_pipeline(c, interp_kills, error, nullptr, (interp_mode == 2 || !leave_out) ? nullptr : &interp_waiting, rounds);
             if (!own_pipeline && !interp_waiting) return fail(error.c_str());
@@ -11032,7 +11033,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 const u32 fewest = !(depth_control & 2) ? INTERP_PASS_VERTICES : !(depth_control & 4) ? INTERP_VOLUME_VERTICES : INTERP_OBJECT_VERTICES;
                 const bool object = fast_linking && (c.initiator & 0x3f) != 8 && (c.initiator >> 16) > fewest && !objects_wait;
                 static const u64 bound = [] {
-                    const char *e = std::getenv("XBOX360_INTERP_BOUND");
+                    const char *e = test_env("XBOX360_INTERP_BOUND");
                     return e ? std::strtoull(e, nullptr, 0) : INTERP_BOUND;
                 }();
                 if (leaving_out && interp_cost + cost > INTERP_BOUND_UNREADY) {
@@ -11206,7 +11207,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             // stay; bytes of the draw's own in a slice let go with the batch. Only where no arena has the room are they copied
             // into a buffer for the draw. (Every draw over two kept buffers had been: 92 GB of vertices in Rise of the Tomb
             // Raider's first ten minutes, a sixth of this thread's time.) XBOX360_ARENA_DRAWS=0 (a test switch): so still.
-            static const bool arena_draws = !(std::getenv("XBOX360_ARENA_DRAWS") && std::getenv("XBOX360_ARENA_DRAWS")[0] == '0');
+            static const bool arena_draws = !(test_env("XBOX360_ARENA_DRAWS") && test_env("XBOX360_ARENA_DRAWS")[0] == '0');
             i32 bound_arena = -1;
             if (arena_draws && words && !vertex_arenas.empty()) {
                 const u32 arenas = static_cast<u32>(std::min<size_t>(vertex_arenas.size(), 32));
@@ -11385,14 +11386,14 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             // The pixels a single rectangle reaches, where it reaches none outside its cover (render_command::cover_exact): only
             // their tiles are readied for it, not all the scissor's (a strip 8 rows tall drawn into a 640x368 target had every
             // tile of the target carried over from the one that wrote them last). XBOX360_COVER_BOUND=0: the scissor's.
-            static const bool bound_off = std::getenv("XBOX360_COVER_BOUND") && std::getenv("XBOX360_COVER_BOUND")[0] == '0';
+            static const bool bound_off = test_env("XBOX360_COVER_BOUND") && test_env("XBOX360_COVER_BOUND")[0] == '0';
             const bool bounded = !bound_off && c.cover_exact && c.cover_x1 > c.cover_x0 && c.cover_y1 > c.cover_y0;
             const i32 rx0 = bounded ? std::max(sx0, c.cover_x0) : sx0, ry0 = bounded ? std::max(sy0, c.cover_y0) : sy0;
             const i32 rx1 = bounded ? std::min(sx1, c.cover_x1) : sx1, ry1 = bounded ? std::min(sy1, c.cover_y1) : sy1;
             // What it writes over whole: a screen-space rectangle (render_command::cover_x0: Direct3D's clears) whose every
             // pixel passes, and no colour blended or masked; its tiles' old bytes are brought from no other target.
             // XBOX360_COVERED=0: brought, as before 2026-12-16.
-            static const bool covered_off = std::getenv("XBOX360_COVERED") && std::getenv("XBOX360_COVERED")[0] == '0';
+            static const bool covered_off = test_env("XBOX360_COVERED") && test_env("XBOX360_COVERED")[0] == '0';
             const u32 dc = c.reg(CTX::RB_DEPTHCONTROL), colorcontrol = c.reg(CTX::RB_COLORCONTROL), mode = c.reg(CTX::RB_MODECONTROL) & 7;
             const bool z_passes = !(dc & 2) || ((dc >> 4) & 7) == 7, stencil_passes = !(dc & 1) || (!(dc & 0x80) && ((dc >> 8) & 7) == 7);
             const bool every_pixel = !covered_off && c.cover_x1 > c.cover_x0 && z_passes && stencil_passes && !(c.reg(CTX::PA_SU_SC_MODE_CNTL) & 3) &&
@@ -11409,14 +11410,14 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             // depths back a last bit apart, not the same ones each run, which that format's steps are fine enough to show where two
             // surfaces all but meet (Red Dead Redemption's town, 2x). Known by the next draw there that is no clear, or by
             // one before.
-            static const bool fills_on = !(std::getenv("XBOX360_FILLS") && std::getenv("XBOX360_FILLS")[0] == '0') && !std::getenv("XBOX360_DUMP");
+            static const bool fills_on = !(test_env("XBOX360_FILLS") && test_env("XBOX360_FILLS")[0] == '0') && !test_env("XBOX360_DUMP");
             const u32 z_op = (dc >> 14) & 7;
             zt->drawn |= !c.flat;
             if (zt->words() && (dc & 6) == 6 && (c.flat & X::render_command::FLAT_DEPTH)) words_cleared(*zt, covered.x0, covered.y0, covered.x1, covered.y1);
             const bool writes_z = (dc & 6) == 6, stencils = dc & 1,
                        z_fills = writes_z && stencils && (z_op == 1 || z_op == 2) && ((c.reg(CTX::RB_STENCILREFMASK) >> 16) & 0xff) == 0xff && (c.flat & X::render_command::FLAT_DEPTH);
             // XBOX360_FILL_LOG=n (a debugging aid): the first n single rectangles drawn all the same, with what they are.
-            static long fill_log = std::getenv("XBOX360_FILL_LOG") ? std::atol(std::getenv("XBOX360_FILL_LOG")) : 0;
+            static long fill_log = test_env("XBOX360_FILL_LOG") ? std::atol(test_env("XBOX360_FILL_LOG")) : 0;
             const auto drawn = [&](const char *how) {
                 if (fill_log <= 0 || c.cover_x1 <= c.cover_x0) return;
                 --fill_log;
@@ -11440,7 +11441,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             };
             // Counted by an occlusion query, a clear still need not be drawn: every sample of its rectangle passes, a number known here.
             // XBOX360_COUNTED_FILLS=0: drawn. 2 (a test's, not with XBOX360_ZPD_ON_GPU=1): drawn, the query's result held against the number.
-            static const char counted_fills = std::getenv("XBOX360_COUNTED_FILLS") ? std::getenv("XBOX360_COUNTED_FILLS")[0] : '1';
+            static const char counted_fills = test_env("XBOX360_COUNTED_FILLS") ? test_env("XBOX360_COUNTED_FILLS")[0] : '1';
             const u32 fill_samples = !c.count ? 0u
                                               : static_cast<u32>(std::max(std::min(covered.x1, static_cast<i32>(zt->width)) - covered.x0, 0)) *
                                                     static_cast<u32>(std::max(std::min(covered.y1, static_cast<i32>(zt->height)) - covered.y0, 0)) * static_cast<u32>(zt->samples);
@@ -11451,7 +11452,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 ++fills_counted;
             };
             // XBOX360_DEPTH_FILLS=0 (a test's): a clear of the depth alone drawn.
-            static const bool depth_fills_on = !(std::getenv("XBOX360_DEPTH_FILLS") && std::getenv("XBOX360_DEPTH_FILLS")[0] == '0');
+            static const bool depth_fills_on = !(test_env("XBOX360_DEPTH_FILLS") && test_env("XBOX360_DEPTH_FILLS")[0] == '0');
             const auto half_fill = [&] { // the depth and stencil a flat one leaves
                 edram_fill f;
                 f.depth = true, f.z = c.flat_z;
@@ -11519,10 +11520,10 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             sync_command = nullptr;
             if (c.dump) {
                 // XBOX360_TARGET_DUMP_MRT=k: its k-th colour target instead of the first (a G-buffer's others).
-                static const u32 dump_mrt = std::getenv("XBOX360_TARGET_DUMP_MRT") ? std::atoi(std::getenv("XBOX360_TARGET_DUMP_MRT")) & 3 : 0;
+                static const u32 dump_mrt = test_env("XBOX360_TARGET_DUMP_MRT") ? std::atoi(test_env("XBOX360_TARGET_DUMP_MRT")) & 3 : 0;
                 dump_targets(cb, slot, c.dump - 1, ts[dump_mrt], zt, end_pass);
                 dump_recorded = true;
-                if (std::getenv("XBOX360_SYNC_AFTER_DUMP"))
+                if (test_env("XBOX360_SYNC_AFTER_DUMP"))
                     std::fprintf(stderr, "[edram sync] -- draw d%u recorded (depth base %u pitch %u msaa %u)\n", c.dump - 1, zt ? zt->base : 0,
                                  zt ? zt->pitch : 0, zt ? zt->msaa : 0);
             }
@@ -11543,7 +11544,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             }
         stays &= current_extent.width >= own.width && current_extent.height >= own.height;
         if (stays && ts != current_ts) {
-            static long stay_log = std::getenv("XBOX360_PASS_LOG") ? std::atol(std::getenv("XBOX360_PASS_LOG")) : 0;
+            static long stay_log = test_env("XBOX360_PASS_LOG") ? std::atol(test_env("XBOX360_PASS_LOG")) : 0;
             if (stay_log > 0) {
                 --stay_log;
                 std::fprintf(stderr, "[xenos pass] stays command %zu:", n);
@@ -11563,7 +11564,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         if (current != fb) {
             // XBOX360_PASS_LOG=n: the first n passes begun, each's targets (by EDRAM base, pitch,
             // MSAA mode and format), and whether the one before ended for them.
-            static long pass_log = std::getenv("XBOX360_PASS_LOG") ? std::atol(std::getenv("XBOX360_PASS_LOG")) : 0;
+            static long pass_log = test_env("XBOX360_PASS_LOG") ? std::atol(test_env("XBOX360_PASS_LOG")) : 0;
             if (pass_log > 0) {
                 --pass_log;
                 std::fprintf(stderr, "[xenos pass] %s command %zu:", current ? "after other targets" : "new", n);
@@ -11599,7 +11600,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 }
                 // XBOX360_TALL_LOG=n: the first n passes over targets 4096 rows or more, with what
                 // bounds their draws (window and screen scissors, viewport, VTE and clipping).
-                static long tall_log = std::getenv("XBOX360_TALL_LOG") ? std::atol(std::getenv("XBOX360_TALL_LOG")) : 0;
+                static long tall_log = test_env("XBOX360_TALL_LOG") ? std::atol(test_env("XBOX360_TALL_LOG")) : 0;
                 if (tall_log > 0 && extent.height >= 4096) {
                     --tall_log;
                     const auto f = [&](u32 r) { return std::bit_cast<float>(c.reg(r)); };
@@ -11609,7 +11610,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                                  f(CTX::PA_CL_VPORT_XSCALE + 2), f(CTX::PA_CL_VPORT_XSCALE + 3), c.reg(CTX::PA_CL_VTE_CNTL), c.reg(CTX::PA_CL_CLIP_CNTL),
                                  c.initiator >> 16);
                 }
-                static const bool whole = std::getenv("XBOX360_WHOLE_PASSES") != nullptr;
+                static const bool whole = test_env("XBOX360_WHOLE_PASSES") != nullptr;
                 const u32 aw = whole ? extent.width : static_cast<u32>(std::clamp(ax, 1, static_cast<i32>(extent.width)));
                 const u32 ah = whole ? extent.height : static_cast<u32>(std::clamp(ay, 1, static_cast<i32>(extent.height)));
                 rbi.renderArea = {{0, 0}, {aw, ah}};
@@ -11745,7 +11746,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         // Redemption's Armadillo). XBOX360_POLY_OFFSET=0: none, as before 2026-12-16.
         {
             const u32 dc_here = c.reg(CTX::RB_DEPTHCONTROL);
-            static const bool offsets = !std::getenv("XBOX360_POLY_OFFSET") || std::getenv("XBOX360_POLY_OFFSET")[0] != '0';
+            static const bool offsets = !test_env("XBOX360_POLY_OFFSET") || test_env("XBOX360_POLY_OFFSET")[0] != '0';
             const u32 su = c.reg(CTX::PA_SU_SC_MODE_CNTL), prim = c.initiator & 0x3f;
             const bool polygons = prim >= 4 && prim != 8;
             const bool front = polygons && (su >> 11 & 1) && !(su & 1), behind = polygons && (su >> 12 & 1) && !(su & 2);
@@ -11851,7 +11852,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             }
         } counting{cb, slot.samples, next_query, false};
         if (c.count && slot.samples) {
-            static long each_draw = std::getenv("XBOX360_ZPD_EACH") ? std::atol(std::getenv("XBOX360_ZPD_EACH")) : 0;
+            static long each_draw = test_env("XBOX360_ZPD_EACH") ? std::atol(test_env("XBOX360_ZPD_EACH")) : 0;
             if (each_draw > 0) {
                 --each_draw;
                 std::fprintf(stderr, "[xenos zpd each] draw for query %u: prim %u count %u, scissor %d,%d %ux%u, pass %ux%u msaa %u, depth %08x\n", next_query,
@@ -11971,7 +11972,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         for (auto &z : slot.zpd)
             for (const later_write &w : later_writes)
                 if (z.write && z.query != ~0u && w.at >= z.at && w.at < z.at + 32) z.marks.emplace_back((w.at - z.at) >> 2, w.stored);
-    static const char *const reuse = std::getenv("XBOX360_ZPD_REUSE"); // (xenos_zpd_reuse.h: a test's)
+    static const char *const reuse = test_env("XBOX360_ZPD_REUSE"); // (xenos_zpd_reuse.h: a test's)
     if (reuse && !slot.zpd.empty() && memory && memory->ram) {
         if (!zpd_reuse) {
             char *end = nullptr;

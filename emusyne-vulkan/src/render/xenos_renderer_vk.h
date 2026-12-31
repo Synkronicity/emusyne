@@ -180,7 +180,7 @@ private:
     // XBOX360_POOL_MB=n: the bound (1 GB by default; 256 MB before 2026-12-08, when the helper and
     // this together took BioShock Infinite's title screen from 12.2 to 17.7 resolves a second).
     const size_t pool_limit = [] {
-        const char *mb = std::getenv("XBOX360_POOL_MB");
+        const char *mb = test_env("XBOX360_POOL_MB");
         return size_t{mb ? std::max<unsigned long>(16, std::strtoul(mb, nullptr, 10)) : 1024} << 20;
     }();
     // Where images that are only sampled or stored to go (none: anywhere). An integrated GPU's device-local heap
@@ -197,7 +197,7 @@ private:
     static constexpr u64 POOL_IDLE = 512, POOL_TRIM_EVERY = 16;
     static constexpr u32 POOL_TRIM_MOST = 32;
     const u64 pool_idle = [] {
-        const char *n = std::getenv("XBOX360_POOL_IDLE");
+        const char *n = test_env("XBOX360_POOL_IDLE");
         return n ? u64{std::strtoull(n, nullptr, 10)} : POOL_IDLE;
     }();
     u64 pool_idled{};
@@ -762,7 +762,7 @@ private:
     // effect, where waiting had stood the game still: Deus Ex's walks, 0.8-1.3 s a pipeline on the
     // efficiency cores, gaps of up to 5 s). pipeline() sets pipeline_not_ready for such a draw.
     bool async_pipelines = [] {
-        const char *v = std::getenv("XBOX360_ASYNC_PIPELINES");
+        const char *v = test_env("XBOX360_ASYNC_PIPELINES");
         return !(v && v[0] == '0');
     }();
     bool pipeline_async{}, pipeline_not_ready{};
@@ -960,7 +960,7 @@ private:
     // interpreter's pipeline built once for the draw's state. XBOX360_SHADER_INTERP=0: off (left out,
     // as before); =all: every draw through it (to compare with the translated shaders).
     int interp_mode = [] {
-        const char *v = std::getenv("XBOX360_SHADER_INTERP");
+        const char *v = test_env("XBOX360_SHADER_INTERP");
         return !v ? 1 : v[0] == '0' ? 0 : std::strcmp(v, "all") == 0 ? 2 : 1;
     }();
     // Its modules, each built in three sizes (xenos_interpreter::size): the vertex shader's, the pixel shader's by what it does with
@@ -1500,7 +1500,7 @@ private:
     [[nodiscard]] bool picture_read(VkImageView picture) const;
     // XBOX360_PICTURE_ENCODES (test switches): 0 a pictured resolve's bytes made at once from the target; 2 made at once
     // from the picture (for replays, which keep nothing on the GPU).
-    int picture_encodes = std::getenv("XBOX360_PICTURE_ENCODES") ? std::atoi(std::getenv("XBOX360_PICTURE_ENCODES")) : 1;
+    int picture_encodes = test_env("XBOX360_PICTURE_ENCODES") ? std::atoi(test_env("XBOX360_PICTURE_ENCODES")) : 1;
     // A copy's put-off encodes dropped unrun (the copy itself let go, or its bytes replaced without being read).
     void drop_encodes(batch_resources &made, gpu_memory &m);
     std::map<u32, gpu_memory> memories;
@@ -1823,7 +1823,7 @@ public:
         u32 end{}, pitch{}, info{}, rx{}, ry{}, rw{}, rh{};
         bool read{};
     };
-    bool encode_census = std::getenv("XBOX360_ENCODE_CENSUS") != nullptr;
+    bool encode_census = test_env("XBOX360_ENCODE_CENSUS") != nullptr;
     std::map<u32, encode_mark> encode_marks;
     u64 census_encodes{}, census_kept{}, census_dead{}, census_reads_decode{}, census_reads_display{}, census_reads_release{};
     void census_read(u32 begin, u32 end, u64 &counter) {
@@ -1844,7 +1844,7 @@ private:
     static constexpr u32 IN_FLIGHT_DEFAULT = 8;
 #endif
     const u32 in_flight_most =
-        std::getenv("XBOX360_IN_FLIGHT") ? std::clamp(static_cast<u32>(std::strtoul(std::getenv("XBOX360_IN_FLIGHT"), nullptr, 10)), 2u, IN_FLIGHT) : IN_FLIGHT_DEFAULT;
+        test_env("XBOX360_IN_FLIGHT") ? std::clamp(static_cast<u32>(std::strtoul(test_env("XBOX360_IN_FLIGHT"), nullptr, 10)), 2u, IN_FLIGHT) : IN_FLIGHT_DEFAULT;
     // The display slots (present): each an image the size of the picture, its framebuffer, and a
     // host-visible copy of its pixels.
     struct display_slot {
@@ -2200,7 +2200,7 @@ struct xenos_render_worker : render_worker<xenos_renderer> {
     // The guest stays a frame or two ahead at most (it waits on the fences the renderer writes).
     xenos_render_worker() : render_worker(queue_depth()) {}
     static size_t queue_depth() {
-        const char *n = std::getenv("XBOX360_RENDER_QUEUE");
+        const char *n = test_env("XBOX360_RENDER_QUEUE");
         return n ? std::max<size_t>(1, std::strtoull(n, nullptr, 10)) : 256;
     }
     // `shader_pack`: the game's shader pack folder (none: no pack, no saved pipeline cache).

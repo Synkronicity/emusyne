@@ -362,6 +362,7 @@ i32 dc_lockstep(const run_config &cfg);
 #if defined(JSM_VULKAN) && EMUSYNE_HAS_CORE(xbox)
 std::string inspect_save(const char *dir, u32 count, long long last);
 i32 inspect_vertices(i32 argc, char **argv);
+i32 inspect_program(i32 argc, char **argv);
 i32 inspect_geometry(i32 argc, char **argv);
 i32 inspect_list(i32 argc, char **argv);
 i32 inspect_pick(i32 argc, char **argv);

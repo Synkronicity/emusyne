@@ -9,6 +9,7 @@
 #include "xenos_ucode.h"
 
 #include "helpers/report_unmodelled.h"
+#include "helpers/test_env.h"
 
 namespace XBOX360::XENOS::UCODE {
 
@@ -1119,7 +1120,7 @@ std::string listing(const program &p, u64 met, std::vector<u32> *constants) {
                 }
                 if (v.empty() && sc.empty()) v = "nop";
                 char fields[48] = "";
-                if (a.exporting && std::getenv("XBOX360_LISTING_EXPORT_FIELDS"))
+                if (a.exporting && test_env("XBOX360_LISTING_EXPORT_FIELDS"))
                     std::snprintf(fields, sizeof fields, "  {vector dest %u mask %x, scalar dest %u mask %x}", a.vector_dest, a.vector_mask, a.scalar_dest, a.scalar_mask);
                 std::snprintf(line, sizeof line, "%3zu  %s%s%s%s%s%s%s\n", n, indent.c_str(), pre.c_str(), v.c_str(), (!v.empty() && !sc.empty()) ? "  +  " : "",
                               sc.c_str(), a.export_zero ? "  (export: other lanes 0)" : "", fields);
