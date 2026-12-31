@@ -141,6 +141,8 @@ struct NVxx_host_renderer {
     [[nodiscard]] u64 display_due_lag_p90() const { return due_lag_p90.load(std::memory_order_relaxed); }
     u32 pipeline_progress(u32 &total) const;
     void wait_pipelines() const;
+    // A test run's: until the game's shader pack is built too (the machine itself does not wait for it).
+    void wait_shader_pack() const;
     ~NVxx_host_renderer();
 
 private:

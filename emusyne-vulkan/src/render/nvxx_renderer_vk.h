@@ -54,6 +54,8 @@ struct NVxx_renderer {
     void teardown();
     [[nodiscard]] bool ready() const { return initialized; }
     u32 prebuild_progress(u32 &total) const;
+    // The shader pack's pipelines still to build (0: none queued, or all built). For a test run that waits for them.
+    [[nodiscard]] size_t shader_pack_left() const;
 
     void render(NVxx::render_batch &batch);
     void render(NVxx::core &gpu) {
