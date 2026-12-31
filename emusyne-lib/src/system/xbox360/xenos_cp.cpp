@@ -2602,7 +2602,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
             std::sort(consts.begin(), consts.end());
             for (u32 n : consts) {
                 const auto f = [&](u32 k) { return std::bit_cast<float>(file[0x4000 + 4 * ((which ? 256 : 0) + n) + k]); };
-                std::fprintf(stderr, "[xenos ps list]   c%u = %g %g %g %g\n", n, f(0), f(1), f(2), f(3));
+                std::fprintf(stderr, "[xenos ps list]   c%u = %.9g %.9g %.9g %.9g\n", n, f(0), f(1), f(2), f(3));
             }
         }
     }
