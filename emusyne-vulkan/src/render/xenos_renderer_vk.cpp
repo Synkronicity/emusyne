@@ -7136,6 +7136,8 @@ void xenos_renderer::programs_found(std::vector<X::found_program> &&found, bool 
     for (const X::found_program &p : found)
         if (const u64 hash = X::shader_hash(p.pixel, p.words); early.known.emplace(hash, now).second) {
             early.pixel += p.pixel;
+            static const bool dumps = test_env("XBOX360_FOUND_DUMP") != nullptr;
+            if (dumps) early.found_words.emplace_back(p.pixel, p.words);
             if (p.pixel && early.asked.contains(hash))
                 if (const auto m = std::ranges::find(early.misses, hash, &early_programs::missed_program::hash); m != early.misses.end())
                     m->found_after = std::chrono::duration<float>(now - m->at).count();
@@ -7193,6 +7195,21 @@ void xenos_renderer::program_asked(const X::shader &s) {
     else early.ahead_s.push_back(std::chrono::duration<float>(std::chrono::steady_clock::now() - k->second).count());
 }
 
+// XBOX360_FOUND_DUMP=file (a test's; a game's code: under /tmp only): the programs found in memory, as notes/x360-interp-bench's
+// vsmatch.py reads them (pixel or not, the words' count, the hash's halves; the words).
+void xenos_renderer::dump_found() {
+    const char *to = test_env("XBOX360_FOUND_DUMP");
+    FILE *out = to ? std::fopen(to, "wb") : nullptr;
+    if (!out) return;
+    for (const auto &[pixel, words] : early.found_words) {
+        const u64 hash = X::shader_hash(pixel, words);
+        const u32 head[4] = {pixel ? 1u : 0u, static_cast<u32>(words.size()), static_cast<u32>(hash), static_cast<u32>(hash >> 32)};
+        std::fwrite(head, 4, 4, out);
+        std::fwrite(words.data(), 4, words.size(), out);
+    }
+    std::fclose(out);
+}
+
 void xenos_renderer::print_early() {
     const std::lock_guard guard(early.lock);
     if (!early.passes) return;
@@ -7208,6 +7225,7 @@ void xenos_renderer::print_early() {
     if (open_layouts)
         std::fprintf(stderr, "[xenos] vertex programs but for their layout: %zu found, %llu halves built ahead; of %llu new to a draw here %llu were known\n", early.forms_known.size(),
                      static_cast<unsigned long long>(early.forms_queued), static_cast<unsigned long long>(early.forms_asked), static_cast<unsigned long long>(early.forms_asked_known));
+    dump_found();
     for (const auto &m : early.forms_missed)
         std::fprintf(stderr, "[xenos] vertex program %016llx not built ahead: %s\n", static_cast<unsigned long long>(m.hash),
                      m.why ? m.why : early.forms_known.contains(m.form) ? "found after its draw" : "not found");
