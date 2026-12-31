@@ -271,7 +271,8 @@ constexpr VkFormat PACKED10_FORMAT = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
 constexpr u32 ALU_BYTES = 512 * 16, FETCH_AT = ALU_BYTES, VERTEX_BASE_AT = FETCH_AT + 192 * 4,
               TEXTURE_BINDING_AT = VERTEX_BASE_AT + 96 * 4, ALPHA_AT = TEXTURE_BINDING_AT + 32 * 4, GUARDS_AT = ALPHA_AT + 8,
               WINDOW_AT = ALPHA_AT + 16, PRIMITIVE_AT = ALPHA_AT + 24, COLOR_SCALE_AT = ALPHA_AT + 28, LOOPS_AT = ALPHA_AT + 44, CLAMP_AT = LOOPS_AT + 32 * 4, GUARDS_HI_AT = CLAMP_AT + 4, FETCH_FAST_AT = (GUARDS_HI_AT + 8 + 15) & ~15u,
-              OPEN_LAYOUT_AT = FETCH_FAST_AT + 32 * 16, CONSTANT_BYTES = OPEN_LAYOUT_AT + X::UCODE::open_layout::FETCHES * 32;
+              OPEN_LAYOUT_AT = FETCH_FAST_AT + 32 * 16, OPEN_OUTS_AT = OPEN_LAYOUT_AT + X::UCODE::open_layout::FETCHES * 32,
+              CONSTANT_BYTES = OPEN_OUTS_AT + X::UCODE::open_layout::OUTS;
 // As many textures as the console has fetch constants (32): Rise of the Tomb Raider draws a Syrian rock with 18, and with 16
 // here its light buffer, the last, was read from whichever texture had the first binding (black, or bright, by the frame).
 // (texture_bindings: how many of them the device takes.)
@@ -399,7 +400,10 @@ void write_constants(u8 *k, const X::render_command &c, const u32 *vertex_base, 
     // (Above the alpha test's bits the depth target's format, for a pixel shader that rounds: xenos_rounded.)
     const u32 alpha[2] = {(c.reg(CTX::RB_COLORCONTROL) & 0xf) | ((c.reg(CTX::RB_DEPTH_INFO) >> 16) & 1) << 4, c.reg(CTX::RB_ALPHA_REF)};
     std::memcpy(k + ALPHA_AT, alpha, sizeof alpha);
-    if (open_layouts && c.vs && c.vs->layout.bound) std::memcpy(k + OPEN_LAYOUT_AT, c.vs->layout.table.data(), c.vs->layout.table.size() * sizeof c.vs->layout.table[0]);
+    if (open_layouts && c.vs && c.vs->layout.bound) {
+        std::memcpy(k + OPEN_LAYOUT_AT, c.vs->layout.table.data(), c.vs->layout.table.size() * sizeof c.vs->layout.table[0]);
+        std::memcpy(k + OPEN_OUTS_AT, c.vs->layout.outs.data(), X::UCODE::open_layout::OUTS);
+    }
     // The guards met: each stage's first 32, then (at the block's end) its next 32.
     const u32 met[2] = {static_cast<u32>(c.vs_met), static_cast<u32>(c.ps_met)};
     std::memcpy(k + GUARDS_AT, met, sizeof met);
@@ -7146,6 +7150,7 @@ void xenos_renderer::programs_found(std::vector<X::found_program> &&found, bool 
                     early.exports.push_back(std::move(vs));
                     early.fresh.store(true, std::memory_order_release);
                 } else if (open_layouts && vs->parsed && vs->layout.hash && early.forms_known.insert(vs->layout.hash).second) {
+                    if (vs->layout.coarse) early.coarse[vs->layout.coarse].emplace_back(vs->layout.hash, vs->words);
                     early.forms_new.push_back(std::move(vs));
                     early.fresh.store(true, std::memory_order_release);
                 }
@@ -7212,6 +7217,8 @@ void xenos_renderer::dump_found() {
 
 void xenos_renderer::print_early() {
     const std::lock_guard guard(early.lock);
+    if (!early.passes && early.forms_fitted) // (a replay: no pass over memory, the programs its draws bring alone)
+        std::fprintf(stderr, "[xenos] %llu bound vertex programs took the module of one known with interpolators taken out\n", static_cast<unsigned long long>(early.forms_fitted));
     if (!early.passes) return;
     auto &a = early.ahead_s;
     std::ranges::sort(a);
@@ -7223,8 +7230,9 @@ void xenos_renderer::print_early() {
                  static_cast<unsigned long long>(early.asked_pixel), a.size(), at(.5), at(.1), static_cast<unsigned long long>(early.asked_vertex),
                  static_cast<unsigned long long>(early.known_vertex));
     if (open_layouts)
-        std::fprintf(stderr, "[xenos] vertex programs but for their layout: %zu found, %llu halves built ahead; of %llu new to a draw here %llu were known\n", early.forms_known.size(),
-                     static_cast<unsigned long long>(early.forms_queued), static_cast<unsigned long long>(early.forms_asked), static_cast<unsigned long long>(early.forms_asked_known));
+        std::fprintf(stderr, "[xenos] vertex programs but for their layout: %zu found, %llu halves built ahead; of %llu new to a draw here %llu were known, %llu more as one known "
+                             "with interpolators taken out\n", early.forms_known.size(), static_cast<unsigned long long>(early.forms_queued),
+                     static_cast<unsigned long long>(early.forms_asked), static_cast<unsigned long long>(early.forms_asked_known), static_cast<unsigned long long>(early.forms_fitted));
     dump_found();
     for (const auto &m : early.forms_missed)
         std::fprintf(stderr, "[xenos] vertex program %016llx not built ahead: %s\n", static_cast<unsigned long long>(m.hash),

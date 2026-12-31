@@ -28,8 +28,33 @@ vec4 x_psize;
 
 #include "xenos_vertex_fetch.glsl"
 
+// An interpolator of a module that leaves their numbers to the draw (UCODE::open_layout::outs): written where the bound program
+// writes it, the number at the place of the program's first step for it; 255: nowhere (Direct3D took it out of the bound one).
+void xenos_open_out(const uint place, const vec4 value) {
+    switch ((xenos_constants.open_outs[place >> 4u][(place >> 2u) & 3u] >> (8u * (place & 3u))) & 0xffu) {
+        case 0u: x_i0 = value; break;
+        case 1u: x_i1 = value; break;
+        case 2u: x_i2 = value; break;
+        case 3u: x_i3 = value; break;
+        case 4u: x_i4 = value; break;
+        case 5u: x_i5 = value; break;
+        case 6u: x_i6 = value; break;
+        case 7u: x_i7 = value; break;
+        case 8u: x_i8 = value; break;
+        case 9u: x_i9 = value; break;
+        case 10u: x_i10 = value; break;
+        case 11u: x_i11 = value; break;
+        case 12u: x_i12 = value; break;
+        case 13u: x_i13 = value; break;
+        case 14u: x_i14 = value; break;
+        case 15u: x_i15 = value; break;
+        default: break;
+    }
+}
+
 void xenos_generated(const float vertex_index) {
     x_pos = xenos_every_op(xenos_vertex_fetch(vertex_index, 0u, 0u, 0u, 0u, 0u) + xenos_open_every(vertex_index));
+    xenos_open_out(0u, x_pos);
 }
 
 #include "xenos_vertex_main.glsl"

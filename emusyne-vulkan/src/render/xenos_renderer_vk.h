@@ -693,6 +693,10 @@ private:
             const char *why{}; // it has no form, or no table; null: not found before its draw
         };
         std::vector<laid_late> forms_missed;
+        // The programs a form's module can be made of, by their coarse form (UCODE::open_layout::coarse): each one's form and words.
+        // A bound program with interpolators taken out has no stored one's form; it takes the module of one it fits (note_form).
+        std::unordered_map<u64, std::vector<std::pair<u64, std::vector<u32>>>> coarse;
+        u64 forms_fitted{};
         std::vector<std::pair<bool, std::vector<u32>>> found_words; // (XBOX360_FOUND_DUMP, a test's: every program found, pixel or not)
         u64 exports_queued{};
         // With open_states every pixel program found, by its outputs: looked at again when the likeliest targets change.

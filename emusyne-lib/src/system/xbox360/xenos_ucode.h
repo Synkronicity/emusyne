@@ -78,6 +78,7 @@ struct alu {
         u8 component{};              // a scalar operand's one component
     };
     u32 vector_op{}, scalar_op{};
+    u16 at{}; // the instruction it is, of the shader's
     u32 vector_dest{}, scalar_dest{};
     u32 vector_mask{}, scalar_mask{}; // bit 0 x .. bit 3 w
     bool exporting{}, vector_clamp{}, scalar_clamp{};
@@ -239,7 +240,23 @@ struct open_layout {
     std::vector<std::array<u32, 8>> table;
     bool bound{};          // the table is whole: every format known (a program as the game loaded it names none)
     const char *why_not{}; // where it has no such form, or no table
+    // Its interpolators' numbers, open as well. Unreal Engine 3's Direct3D (Batman: Arkham City, Dishonored) binds a vertex program
+    // for the pixel program it is drawn with: an interpolator that one does not read has its steps made steps of nothing
+    // (C8000000 00000000 02000000), and those left are numbered anew, so a bound program is the stored one in its fetches' fields
+    // alone only where every interpolator is read. A module made with a layout therefore writes each interpolator where the draw
+    // says: `outs`, by place (the program's steps that write an interpolator or are a step of nothing, in the instructions'
+    // order), the number the bound program writes there, NONE for a step of nothing; the module asks at the first place that
+    // writes each of its own. `coarse`: the form without those steps, by which a bound program finds the stored ones it may be
+    // of (open_layout_fits says whether it is); 0: no such step.
+    static constexpr u32 OUTS = 128;
+    u64 coarse{};
+    std::array<u8, OUTS> outs{};
+    std::vector<u16> out_at; // by place: its instruction
+    std::vector<u8> out_of;  // by step: its place (NONE: no such step)
 };
+// Whether a bound program (its words and layout) is the program `source` as Direct3D binds it: the same at every place it kept
+// but for the interpolator's number, each interpolator of the source's kept whole under one number, or dropped whole.
+bool open_layout_fits(std::span<const u32> words, const open_layout &bound, std::span<const u32> source);
 open_layout open_layout_of(std::span<const u32> words, const program &p);
 
 // A parsed program as text, a step a line (a disassembly, for reading a game's shaders): fetches,
