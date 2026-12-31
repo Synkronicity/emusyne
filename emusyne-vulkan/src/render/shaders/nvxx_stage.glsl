@@ -257,7 +257,10 @@ void STAGE(texture_stage)(STAGE_ONLY) {
                        bvec4(fn==7u);
             // textureGather's order: (0,1) (1,1) (1,0) (0,0) from the corner texel.
             float lit=dot(vec4(pass),vec4((1.0-f.x)*f.y,f.x*f.y,f.x*(1.0-f.y),(1.0-f.x)*(1.0-f.y)));
-            t[s]=vec4(floor(lit*255.0+0.5)/255.0);
+            // Coordinates that are no numbers (a matrix the game left unset: Ninja Gaiden Black's second shadow map in a
+            // cut-scene) make the weights none either, and the blend that follows turned its walls black. The console's
+            // texel is 0 or 1 whatever it is given; which of them is not measured: lit here, as where no map is cast.
+            t[s]=vec4(isnan(lit)?1.0:floor(lit*255.0+0.5)/255.0);
         }
         // A volume read as PROJECT2D or PROJECT3D: (s, t, r) / q.
         else if(volume)t[s]=STAGE(fetch_volume)(PASS_AND p.xyz/(abs(p.w)>1e-30?p.w:1.0));
