@@ -72,9 +72,23 @@ struct xbox360_title_updates_page {
     [[nodiscard]] std::string library_root(imgui_emusyne_app &app) const;
     void say(std::string text, bool error);
 
+    // The disc's game as a list for a controller (console_ui.cpp): its title updates, one or none chosen; those
+    // XboxUnity has for this disc; its downloads, each on or off; and a file to add.
+    struct game_row {
+        enum kind_t { heading, note, no_update, update, find, stop, offer, download, add } kind{heading};
+        std::string label, value;
+        bool on{};                                  // the update chosen, or the download on
+        std::string path;                           // the library's file: an update, a download
+        xbox360_game_content::xboxunity::offer unity; // an offer
+        [[nodiscard]] bool can_choose() const { return kind != heading && kind != note; }
+    };
+    [[nodiscard]] std::vector<game_row> game_rows(imgui_emusyne_app &app);
+    void choose_row(imgui_emusyne_app &app, const game_row &row);
+
 private:
     [[nodiscard]] bool machine_on(imgui_emusyne_app &app) const;
-    [[nodiscard]] std::unique_ptr<xbox360_game_content::opened_drive> open_drive(bool writable, std::string &error) const;
+    [[nodiscard]] std::unique_ptr<xbox360_game_content::opened_drive> open_drive(imgui_emusyne_app &app, bool writable,
+                                                                                 std::string &error) const;
     // The title's drive brought in line with its folder, when the 360 is off and a drive is chosen.
     void sync(imgui_emusyne_app &app, u32 title_id);
 };
