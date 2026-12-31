@@ -16,6 +16,7 @@ layout(std430, set = 0, binding = 0) readonly buffer xenos_vertex_block { uint w
 
 void xenos_generated() {
     x_c0 = xenos_every_op(xenos_interpolator(0u)) + xenos_param_gen() + xenos_vertex_fetch(0.0, 0u, 0u, 0u, 0u, 0u);
+    xenos_inputs_kept();
 #ifdef XENOS_DEPTH
     x_depth = x_c0;
 #endif

@@ -5658,7 +5658,7 @@ void imgui_emusyne_app::gui_mt_start()
         }
         // The machine runs once the game's saved shaders are read and its pipelines built ahead (preparing_shaders shows how
         // far they are), as the OG Xbox's. Read they must be, before any draw.
-        if (const xenos_shader_progress p = x360_host_renderer->shader_progress(); p.reading || (made_now && p.done < p.total)) {
+        if (const xenos_shader_progress p = x360_host_renderer->shader_progress(); p.reading || p.disc || (made_now && p.done < p.total)) {
             x360_host_renderer->hurry_shaders(true);
             shaders_from_ns = SDL_GetTicksNS();
             emu_start_pending = true;
@@ -16393,7 +16393,7 @@ bool imgui_emusyne_app::preparing_shaders()
         // First the driver's saved caches (each part's bytes as it is in: a part is one call of the driver's, which compiles
         // all its shaders), then the pipelines the game drew with before, one by one; those may go on behind the game.
         const xenos_shader_progress p = x360_host_renderer->shader_progress();
-        done = !p.reading && p.done >= p.total;
+        done = !p.reading && !p.disc && p.done >= p.total;
         // (The interpreter's draw for whatever is not built: made while a game runs they would take the time of its own.)
         may_skip = !p.reading && !p.general;
         const unsigned seconds = static_cast<unsigned>((SDL_GetTicksNS() - shaders_from_ns) / 1'000'000'000ull);
@@ -16402,6 +16402,10 @@ bool imgui_emusyne_app::preparing_shaders()
 #if !defined(__APPLE__)
             note = "";
 #endif
+            snprintf(count, sizeof(count), "%.0f / %.0f MB, %u s", p.done / 1048576.0, p.total / 1048576.0, seconds);
+        } else if (p.disc) {
+            // (Once a game, or after an update: what its disc holds is compiled before the first picture, not in the middle of play.)
+            title = "Reading this game's shaders from its disc...", note = p.general ? "" : "Or start now: they are built as the game runs.";
             snprintf(count, sizeof(count), "%.0f / %.0f MB, %u s", p.done / 1048576.0, p.total / 1048576.0, seconds);
         } else {
             title = "Preparing shaders...", note = p.general ? "Only the first time after an update." : "Or start now: those left are built as the game runs.";

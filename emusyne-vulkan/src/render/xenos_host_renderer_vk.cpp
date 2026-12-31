@@ -13,14 +13,60 @@
 #include <pthread.h>
 #endif
 #include <algorithm>
+#include <functional>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
 #include "helpers/test_env.h"
 #include "render/vk_context.h"
+#ifdef EMUSYNE_VULKAN_INFLATES
+#include "miniz.h"
+#endif
 
 namespace X = XBOX360::XENOS;
+
+#ifdef EMUSYNE_VULKAN_INFLATES
+// A game's archives hold much of what it loads compressed, shader programs with it: of the 10,902 containers on Rise of the
+// Tomb Raider's disc 2,195 stand in zlib streams alone, 507 of them pixel programs, and those were the programs of its first
+// scene that nothing had compiled. Each stream that begins in [from, end) is inflated and looked through as the disc is, at
+// each of the four places a word can begin. A zlib header's two bytes are common (333,546 on that disc); a stream that inflates
+// to its end with its checksum right is one (57,148, 2.2 GB inflated). `after`: where the last one ended, its bytes not looked
+// at for more. Returns how many there were.
+static u64 look_in_streams(X::shader_scan &scan, std::span<const u8> image, u64 from, u64 end, u64 &after, std::vector<u8> &out,
+                           std::vector<X::found_program> &found, std::vector<u64> &again) {
+    constexpr size_t FIRST = 256u << 10, MOST = 64u << 20;
+    const u8 *const data = image.data();
+    u64 streams = 0;
+    for (u64 at = std::max(from, after); at + 2 <= end; ++at) {
+        if (data[at] != 0x78 || (data[at + 1] != 0x01 && data[at + 1] != 0x5e && data[at + 1] != 0x9c && data[at + 1] != 0xda)) continue;
+        tinfl_decompressor inflater;
+        tinfl_init(&inflater);
+        if (out.size() < FIRST) out.resize(FIRST);
+        const size_t there = static_cast<size_t>(std::min<u64>(image.size() - at, MOST));
+        size_t taken = 0, made = 0;
+        for (;;) {
+            size_t in = there - taken, room = out.size() - made;
+            const tinfl_status status = tinfl_decompress(&inflater, data + at + taken, &in, out.data(), out.data() + made, &room,
+                                                         TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_COMPUTE_ADLER32 | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+            taken += in, made += room;
+            if (status == TINFL_STATUS_DONE) break;
+            if (status != TINFL_STATUS_HAS_MORE_OUTPUT || out.size() >= MOST) {
+                made = 0;
+                break;
+            }
+            out.resize(out.size() * 2);
+        }
+        if (made < 64) continue;
+        ++streams;
+        // (What the scan read where is the disc's, or the last stream's.)
+        for (size_t shift = 0; shift < 4; ++shift) scan.forget_places(), scan.look_on_disc(std::span<const u8>(out.data() + shift, made - shift), 0, made - shift, found, again);
+        after = at + taken;
+        at = after - 1;
+    }
+    return streams;
+}
+#endif
 
 xenos_host_renderer::~xenos_host_renderer() { detach(); }
 
@@ -85,6 +131,12 @@ bool xenos_host_renderer::attach(X::core &core, void (*host_call)(int (*fn)(void
         worker->settled_renderer().console_programs(cp->own_programs());
     if (const char *scan = test_env("XBOX360_SHADER_SCAN"); looks_for_programs && (scan ? scan[0] != '0' : worker->settled_renderer().wants_programs()))
         program_watcher.start(core, worker->settled_renderer());
+    // XBOX360_DISC_SCAN=0 (tests'): the game's disc is not read for its programs. XBOX360_DISC_WAIT=1 (a headless run's): the
+    // machine starts when all of them are built, as behind the application's progress bar.
+    if (const char *disc = test_env("XBOX360_DISC_SCAN"); looks_for_programs && worker->settled_renderer().takes_disc_programs() && !(disc && *disc == '0')) {
+        program_watcher.read_disc(core, *this);
+        if (test_env("XBOX360_DISC_WAIT")) worker->settled_renderer().wait_disc();
+    }
     // XBOX360_FOUND_LOAD=file (a test's; a game's code: under /tmp only): the programs a run found in its memory (XBOX360_FOUND_DUMP's
     // file), as if a pass had found them now: a replay has no memory to look through.
     if (const char *from = test_env("XBOX360_FOUND_LOAD"))
@@ -192,13 +244,203 @@ void xenos_host_renderer::program_watch::start(X::core &cp, xenos_renderer &rend
 }
 
 void xenos_host_renderer::program_watch::stop() {
-    if (!thread.joinable()) return;
+    if (!thread.joinable() && !disc_thread.joinable()) return;
     {
         const std::lock_guard guard(lock);
         quit = true;
     }
     wake.notify_all();
-    thread.join();
+    if (thread.joinable()) thread.join();
+    if (disc_thread.joinable()) disc_thread.join();
+}
+
+void xenos_host_renderer::program_watch::read_disc(X::core &cp, xenos_host_renderer &host) {
+    xenos_render_worker &worker = *host.worker;
+    if (disc_thread.joinable()) return;
+    u64 size = 0;
+    {
+        const std::lock_guard still(cp.disc_moves);
+        size = cp.disc_image.size();
+    }
+    {
+        const std::lock_guard guard(lock);
+        quit = false;
+    }
+    // (Here, not on the thread: the application asks how far this is as soon as the renderer is attached.)
+    if (size && !worker.settled_renderer().disc_was_read(size)) worker.settled_renderer().disc_read(0, size, false);
+    disc_thread = std::thread([this, &cp, &host] { look_at_disc(cp, host); });
+}
+
+// The game's disc, read through once for the programs it holds as Direct3D makes them (Rise of the Tomb Raider 8,227 pixel programs
+// and 437 vertex programs, Far Cry 3 1,259 and 127; a game that packs its files has few: Red Dead Redemption 26), before the machine
+// starts: the application holds the machine and shows how far this is (xenos_renderer::shader_progress), and what is found is
+// compiled behind the same bar, which its player may leave at any time. The owner, 2026-12-31: a first start may take a quarter of an
+// hour; a pipeline compiled in the middle of a fight may not be. Once the machine runs, only while it reads nothing itself. A disc
+// put in later is read the same way, behind the game.
+void xenos_host_renderer::program_watch::look_at_disc(X::core &cp, xenos_host_renderer &host) {
+#if defined(__APPLE__)
+    pthread_setname_np("xenos-disc");
+#elif defined(__linux__)
+    pthread_setname_np(pthread_self(), "xenos-disc");
+#endif
+    constexpr u64 STEP = 8u << 20;
+    xenos_renderer &renderer = host.worker->settled_renderer();
+    const u8 *read_image = nullptr; // the one read through last, by its mapping
+    u64 read_bytes = 0, last_read = cp.drives_read.load(std::memory_order_relaxed);
+    for (;;) {
+        const u8 *image = nullptr;
+        u64 size = 0;
+        {
+            const std::lock_guard still(cp.disc_moves);
+            image = cp.disc_image.data(), size = cp.disc_image.size();
+        }
+        if (!size || (image == read_image && size == read_bytes) || renderer.disc_was_read(size)) {
+            std::unique_lock guard(lock);
+            if (wake.wait_for(guard, std::chrono::milliseconds(500), [this] { return quit; })) return;
+            continue;
+        }
+        X::shader_scan scan;
+        const auto began = std::chrono::steady_clock::now();
+        u64 programs = 0;
+        // The console's own, in its flash's executables: before the game's, as it draws with them first.
+        if (cp.flash_programs)
+            if (auto some = std::make_shared<std::vector<X::found_program>>(cp.flash_programs()); !some->empty()) {
+                programs += some->size();
+                host.run_aside([some](xenos_renderer &r) { r.programs_on_disc(std::move(*some), false); });
+            }
+#ifdef EMUSYNE_VULKAN_INFLATES
+        // XBOX360_DISC_STREAMS=0 (a test's): the disc as it is alone.
+        static const bool in_streams = !(test_env("XBOX360_DISC_STREAMS") && test_env("XBOX360_DISC_STREAMS")[0] == '0');
+        std::vector<u8> inflated;
+        u64 stream_end = 0, streams = 0, in_them = 0;
+#endif
+        // Executables: each file begins a sector, and its image is at most this much of the disc behind it. XBOX360_DISC_REPORT=1
+        // (a test's): a line for each.
+        constexpr u64 SECTOR = 2048, EXECUTABLE_MOST = 256u << 20;
+        static const bool reported = test_env("XBOX360_DISC_REPORT") != nullptr;
+        u64 executables = 0, in_executables = 0, executables_shut = 0;
+        std::vector<std::pair<u32, u64>> later; // those that the running hypervisor's keys may open: the image's bytes, where it is
+        // An executable's programs, looked for where its own stand (at its words) and where what it holds of the game's files may
+        // have them: anywhere, or packed.
+        const auto look_in_executable = [&](const std::vector<u8> &loaded, u64 at, std::vector<X::found_program> &found, std::vector<u64> &again) {
+            const size_t before = found.size();
+            for (size_t shift = 0; shift < 4 && shift < loaded.size(); ++shift)
+                scan.forget_places(), scan.look_on_disc(std::span<const u8>(loaded.data() + shift, loaded.size() - shift), 0, loaded.size() - shift, found, again);
+            const size_t bare = found.size() - before;
+            u64 inside = 0;
+#ifdef EMUSYNE_VULKAN_INFLATES
+            if (u64 inside_end = 0; in_streams) inside = look_in_streams(scan, loaded, 0, loaded.size(), inside_end, inflated, found, again);
+#endif
+            scan.forget_places();
+            ++executables, in_executables += found.size() - before;
+            if (reported)
+                std::fprintf(stderr, "[xenos disc] the executable at byte %llu: an image of %zu KB, %zu programs in it as they are, %zu more in the %llu zlib streams in it\n",
+                             static_cast<unsigned long long>(at), loaded.size() >> 10, bare, found.size() - before - bare, static_cast<unsigned long long>(inside));
+        };
+        bool whole = true;
+        for (u64 from = 0; from < size && whole; from += STEP) {
+            for (u32 waited = 0;; ++waited) {
+                {
+                    std::unique_lock guard(lock);
+                    if (wake.wait_for(guard, std::chrono::milliseconds(waited ? 100 : 0), [this] { return quit; })) return renderer.disc_read(from, size, true);
+                }
+                const u64 read = cp.drives_read.load(std::memory_order_relaxed);
+                if (std::exchange(last_read, read) == read) break;
+            }
+            std::vector<X::found_program> found;
+            std::vector<u64> again;
+            {
+                const std::lock_guard still(cp.disc_moves);
+                if (cp.disc_image.data() != image || cp.disc_image.size() != size) whole = false;
+                else {
+                    scan.look_on_disc(cp.disc_image, from, from + STEP, found, again);
+#ifdef EMUSYNE_VULKAN_INFLATES
+                    if (in_streams) {
+                        const size_t plain = found.size();
+                        streams += look_in_streams(scan, cp.disc_image, from, std::min(from + STEP, size), stream_end, inflated, found, again);
+                        in_them += found.size() - plain;
+                    }
+#endif
+                    if (cp.executable_image)
+                        for (u64 at = (from + SECTOR - 1) / SECTOR * SECTOR; at + 4 <= std::min(from + STEP, size); at += SECTOR) {
+                            if (std::memcmp(image + at, "XEX2", 4)) continue;
+                            bool with_running = false;
+                            const std::vector<u8> loaded = cp.executable_image(cp.disc_image.subspan(at, std::min(size - at, EXECUTABLE_MOST)), {}, with_running);
+                            if (loaded.empty()) {
+                                ++executables_shut;
+                                // (The image's bytes: in its security block, which its header's word at 16 places.)
+                                if (const u64 security = at + (u32{image[at + 16]} << 24 | u32{image[at + 17]} << 16 | u32{image[at + 18]} << 8 | image[at + 19]); with_running && security + 8 <= size)
+                                    later.emplace_back(u32{image[security + 4]} << 24 | u32{image[security + 5]} << 16 | u32{image[security + 6]} << 8 | image[security + 7], at);
+                                if (reported) std::fprintf(stderr, "[xenos disc] the executable at byte %llu: not read%s\n", static_cast<unsigned long long>(at), with_running ? " yet" : "");
+                                continue;
+                            }
+                            look_in_executable(loaded, at, found, again);
+                        }
+                }
+            }
+            if (!whole) break;
+            programs += found.size();
+            renderer.disc_read(std::min(from + STEP, size), size, false);
+            if (!found.empty()) {
+                // (A std::function's target is copied: the programs behind a pointer.)
+                auto some = std::make_shared<std::vector<X::found_program>>(std::move(found));
+                host.run_aside([some](xenos_renderer &r) { r.programs_on_disc(std::move(*some), false); });
+            }
+        }
+        if (!whole) {
+            renderer.disc_read(0, 0, true);
+            continue;
+        }
+        read_image = image, read_bytes = size;
+        std::fprintf(stderr, "[xenos disc] %llu programs in the %llu MB of the game's disc, read in %.1f s\n", static_cast<unsigned long long>(programs),
+                     static_cast<unsigned long long>(size >> 20), std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count());
+#ifdef EMUSYNE_VULKAN_INFLATES
+        if (streams)
+            std::fprintf(stderr, "[xenos disc] %llu of them in the %llu zlib streams on it\n", static_cast<unsigned long long>(in_them), static_cast<unsigned long long>(streams));
+#endif
+        if (executables || executables_shut)
+            std::fprintf(stderr, "[xenos disc] %llu of them in the %llu executables on it, read as the console loads them; %llu more executables not read, %zu of them to try with the running console's keys\n",
+                         static_cast<unsigned long long>(in_executables), static_cast<unsigned long long>(executables), static_cast<unsigned long long>(executables_shut), later.size());
+        host.run_aside([](xenos_renderer &r) { r.programs_on_disc({}, true); });
+        // Those the flash's keys did not open, once the machine's kernel runs (its drives have read: the hypervisor in RAM is the
+        // updated one by then, long before a game's executable is loaded). The largest first, which is the game's; the hypervisor is
+        // looked through for the first two alone (a third of a second each, or two for one in LZX), the rest by the keys found.
+        std::sort(later.begin(), later.end(), std::greater<>());
+        for (bool tried = later.empty(); !tried;) {
+            {
+                std::unique_lock guard(lock);
+                if (wake.wait_for(guard, std::chrono::milliseconds(250), [this] { return quit; })) return;
+            }
+            if (!cp.drives_read.load(std::memory_order_relaxed)) continue;
+            constexpr size_t HYPERVISOR = 0x40000;
+            std::vector<u8> hypervisor;
+            {
+                const std::lock_guard still(cp.ram_moves);
+                if (cp.port.ram && cp.port.ram_size >= HYPERVISOR) hypervisor.assign(cp.port.ram, cp.port.ram + HYPERVISOR);
+            }
+            if (hypervisor.empty()) continue;
+            tried = true;
+            const auto from = std::chrono::steady_clock::now();
+            const u64 before = in_executables, opened_before = executables;
+            std::vector<X::found_program> found;
+            std::vector<u64> again;
+            for (size_t i = 0; i < later.size(); ++i) {
+                const std::lock_guard still(cp.disc_moves);
+                if (cp.disc_image.data() != image || cp.disc_image.size() != size) break;
+                const u64 at = later[i].second;
+                bool with_running = false;
+                const std::vector<u8> loaded = cp.executable_image(cp.disc_image.subspan(at, std::min(size - at, EXECUTABLE_MOST)), i < 2 ? std::span<const u8>(hypervisor) : std::span<const u8>(), with_running);
+                if (!loaded.empty()) look_in_executable(loaded, at, found, again);
+            }
+            std::fprintf(stderr, "[xenos disc] %llu more programs in %llu executables that the running console's keys opened, %.1f s after its kernel was up\n",
+                         static_cast<unsigned long long>(in_executables - before), static_cast<unsigned long long>(executables - opened_before),
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count());
+            if (!found.empty()) {
+                auto some = std::make_shared<std::vector<X::found_program>>(std::move(found));
+                host.run_aside([some](xenos_renderer &r) { r.programs_on_disc(std::move(*some), false); });
+            }
+        }
+    }
 }
 
 void xenos_host_renderer::flip_stats::print(const char *when) {
@@ -626,6 +868,16 @@ bool xenos_host_renderer::read_display(u32 slot, std::vector<u32> &rgba, u32 &wi
         rgba[i] = 0xff000000u | (v & 0xff00u) | (v >> 16 & 0xffu) | (v & 0xffu) << 16;
     }
     return true;
+}
+
+void xenos_host_renderer::run_aside(std::function<void(xenos_renderer &)> job) {
+    const std::lock_guard numbering(submit_lock);
+    const u64 number = ++queued;
+    worker->run([this, number, job = std::move(job)](xenos_renderer &renderer) {
+        job(renderer);
+        const std::lock_guard guard(results_lock);
+        results[number] = job_result{true, {}, {}};
+    });
 }
 
 bool xenos_host_renderer::run_waited(std::function<bool(xenos_renderer &, std::string &)> job, std::string &error) {

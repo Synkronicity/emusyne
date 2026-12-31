@@ -97,6 +97,10 @@ private:
         std::condition_variable wake;
         bool quit{};
         void start(XBOX360::XENOS::core &cp, xenos_renderer &renderer);
+        // The game's disc read through for its programs, on a thread of its own (look_at_disc).
+        std::thread disc_thread;
+        void read_disc(XBOX360::XENOS::core &cp, xenos_host_renderer &host);
+        void look_at_disc(XBOX360::XENOS::core &cp, xenos_host_renderer &host);
         void stop();
         ~program_watch() { stop(); }
     } program_watcher;
@@ -175,6 +179,8 @@ private:
     // A job of the renderer's own on the worker, numbered with the hand-overs, waited for: false with
     // `error` where it failed.
     bool run_waited(std::function<bool(xenos_renderer &, std::string &)> job, std::string &error);
+    // A job of no hand-over, not waited for (the disc's programs): numbered and given a result as every job of the worker's is.
+    void run_aside(std::function<void(xenos_renderer &)> job);
     void host(int (*fn)(void *), void *context);
 
     XBOX360::XENOS::core *cp{};

@@ -550,6 +550,12 @@ if(ANDROID)
 else()
     target_link_libraries(emusyne-vulkan PUBLIC emusyne-lib ${EMUSYNE_SDL3_LIBRARY} ${Vulkan_LIBRARIES})
 endif()
+# miniz (the root's one copy), where the build has it: the Xbox 360's pass over a game's disc inflates the zlib streams of its
+# archives (xenos_host_renderer_vk.cpp).
+if(TARGET miniz)
+    target_link_libraries(emusyne-vulkan PRIVATE miniz)
+    target_compile_definitions(emusyne-vulkan PRIVATE EMUSYNE_VULKAN_INFLATES=1)
+endif()
 
 if(EMUSYNE_PC_GLIDE_TEXTURE_PROFILE)
     set_property(SOURCE src/render/pc_glide_renderer_vk.cpp APPEND PROPERTY

@@ -25,6 +25,20 @@ float xenos_rounded(const float z, const bool float_depth) {
 
 vec4 xenos_interpolator(const uint i) { return i_interpolators[i]; }
 
+// Every interpolator read, where the draw's constants say what they never do (a primitive type is 1 to 22). A driver that
+// compiles a pipeline's stages together (AMD's for Windows) makes the vertex program's code again for each set of interpolators
+// the pixel program beside it reads: one vertex program with eight pixel programs it had compiled, 135 to 242 ms each; with
+// pixel programs that call this, 214 ms once and 1 to 2 ms each after. For a general variant's module (xenos_renderer's
+// INPUTS_KEPT): its vertex program is then one the driver has compiled, whichever pixel program it stood beside. The inputs
+// of xenos_param_gen with them: of ten such pipelines that took 270 to 480 ms after all in a first start of Rise of the Tomb
+// Raider, nine had a pixel program with generated parameters, their vertex programs compiled beside ones without.
+void xenos_inputs_kept() {
+    if (xenos_constants.primitive != 0xffffffffu) return;
+    vec4 all = gl_FragCoord + vec4(gl_PointCoord, gl_FrontFacing ? 1.0 : 0.0, 0.0);
+    for (uint i = 0u; i < 16u; ++i) all += i_interpolators[i];
+    if (floatBitsToUint(all.x + all.y + all.z + all.w) == 0x7fc0beefu) discard;
+}
+
 // A colour as its target's format holds it (color_clamp's bits for the target, shifted to bit 0:
 // bit 0 unsigned normalised, bit 4 7e3, bit 8 16:16:16:16 fixed): clamped, a NaN as 0 (the
 // hardware's conversions; tested by its bits, which a fast-math compiler cannot fold away).

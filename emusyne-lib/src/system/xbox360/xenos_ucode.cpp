@@ -946,6 +946,7 @@ open_layout open_layout_of(std::span<const u32> words, const program &p) {
             out.group_of[ranked[n].step] = run_first;
             if (bound && !table_entry(f, table[rank])) bound = false, out.why_not = "a format with no table entry";
             table[rank][1] |= k << 22;
+            if (g.count > 63) return out.why_not = "more fetches side by side than a table entry counts", out;
             table[g.first][1] = (table[g.first][1] & ~(63u << 24)) | u32{g.count} << 24;
             // In the place of the run's n-th instruction: what a fetch keeps as it is bound.
             const size_t at = 3 * size_t{run[n].at};
