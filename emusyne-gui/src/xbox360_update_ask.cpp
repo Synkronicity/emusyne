@@ -138,8 +138,8 @@ void imgui_emusyne_app::poll_x360_update() {
         std::snprintf(size, sizeof size, "%.1f MB", static_cast<double>(newest->kib) / 1024.0);
         show_app_notice("Title update",
                         "There is an update for this game: number " + std::to_string(newest->number) + ", " + size +
-                        ".\n\nDownload it and use it? You can change this later: press L3 on the game in the list, or open "
-                        "Game Content in the full GUI.",
+                        ".\n\nDownload it and use it? Updates and DLC in the games list changes this later, or Game Content in the "
+                        "full GUI.",
                         {"Download and use it", "Not now"}, [this, offer = *newest](int chosen) {
                             if (chosen != 0) {
                                 start_after_x360_updates(true);
