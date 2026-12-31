@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 
 namespace el1::code_memory {
@@ -88,7 +89,15 @@ int protect(void *pointer, size_t bytes, MIR_mem_protect_t protection, void *) {
     return 0;
 }
 
-MIR_code_alloc callbacks{map, unmap, protect, nullptr};
+// Data kept beside code (a thunk's prefix): written where it lies, the pool being ordinary memory. No instruction changes,
+// so the instruction cache is told nothing; code goes by protect, which tells it of the bytes it is given.
+int write_data(void *pointer, const void *data, size_t bytes, void *) {
+    if (!data || !contains(reinterpret_cast<uintptr_t>(pointer), bytes)) return -1;
+    std::memcpy(pointer, data, bytes);
+    return 0;
+}
+
+MIR_code_alloc callbacks{map, unmap, protect, nullptr, write_data};
 }
 
 bool initialize() {
