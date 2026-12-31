@@ -175,7 +175,7 @@ int main(int argc, char **argv)
             std::fprintf(stderr, "%s\n", error.c_str());
             return 1;
         }
-        std::printf("an Xbox 360's nand.bin, fuses.bin and key_1bl.bin are in %s\n", paths[1]);
+        std::printf("an Xbox 360's nand.bin, fuses.bin, key_1bl.bin and pubkey_1bl.bin are in %s\n", paths[1]);
         return 0;
     }
 #endif

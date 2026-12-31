@@ -30,9 +30,10 @@ using bytes = std::vector<u8>;
 using package_reader = std::function<bool(std::string_view path, bytes &out)>;
 
 struct console_files {
-    bytes nand;    // nand.bin: the 16 MB flash, each page with its spare bytes
-    bytes fuses;   // fuses.bin: twelve big-endian lines
-    bytes key_1bl; // key_1bl.bin: the boot ROM's key, read out of the package's xeBuild/options.ini
+    bytes nand;       // nand.bin: the 16 MB flash, each page with its spare bytes
+    bytes fuses;      // fuses.bin: twelve big-endian lines
+    bytes key_1bl;    // key_1bl.bin: the boot ROM's key, read out of the package's xeBuild/options.ini
+    bytes pubkey_1bl; // pubkey_1bl.bin: the boot ROM's RSA public key, which the package lacks
 };
 
 // Builds the console `seed` names: the same seed gives the same console (its keyvault's serial

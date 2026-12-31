@@ -71,6 +71,8 @@ int main() {
               "the fuses are x360_inputs.py's");
         check(sha256_hex(read_file(folder / "key_1bl.bin")) == "d59238767d1bde5b98c35c6bb48a4f5a48fc7e0d2d187a0715b897aa86af8bc1",
               "the boot ROM key is the one the catalog names");
+        check(sha256_hex(read_file(folder / "pubkey_1bl.bin")) == "10d62017128adfa2dafc8b796dc5fded520480da53a55c11347af0e8dab9799a",
+              "the boot ROM's public key is the one the catalog names");
         // A console in use is never built over, and its seed builds it again once it is gone.
         check(!xbox360_console_setup::install(package, folder.string(), wanted, error), "a second console is not written over the first");
         std::filesystem::remove(folder / "nand.bin");

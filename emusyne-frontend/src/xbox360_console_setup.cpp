@@ -76,6 +76,7 @@ bool install(const std::string &package_path, const std::string &folder, const o
     // The flash last: it is what says a console is here.
     if (!write_file(into / "kv_seed.txt", seed_text, static_cast<size_t>(seed_bytes)) ||
         !write_file(into / "key_1bl.bin", console.key_1bl.data(), console.key_1bl.size()) ||
+        !write_file(into / "pubkey_1bl.bin", console.pubkey_1bl.data(), console.pubkey_1bl.size()) ||
         !write_file(into / "fuses.bin", console.fuses.data(), console.fuses.size()) ||
         !write_file(into / "nand.bin", console.nand.data(), console.nand.size())) {
         fs::remove(into / "nand.bin", ec);

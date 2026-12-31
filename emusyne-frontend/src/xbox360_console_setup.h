@@ -16,9 +16,9 @@ struct options {
     u64 seed{};
 };
 
-// Writes nand.bin, fuses.bin, key_1bl.bin and kv_seed.txt (the console's seed, to build the same
-// console again) into `folder`. A nand.bin already there is a console in use, with its settings
-// and whatever the system has written: nothing is written and `error` says so.
+// Writes nand.bin, fuses.bin, key_1bl.bin, pubkey_1bl.bin and kv_seed.txt (the console's seed, to
+// build the same console again) into `folder`. A nand.bin already there is a console in use, with its
+// settings and whatever the system has written: nothing is written and `error` says so.
 [[nodiscard]] bool install(const std::string &package_path, const std::string &folder, const options &wanted,
                            std::string &error);
 
