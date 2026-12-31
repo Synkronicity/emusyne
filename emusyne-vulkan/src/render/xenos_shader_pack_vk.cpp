@@ -1270,7 +1270,7 @@ void xenos_renderer::open_pack() {
         // and MoltenVK reads them all at the start: past 128 MB, dropped and grown again. Elsewhere a pack's own
         // pipelines can need more than that (AMD's Windows driver keeps 17 KB for each, 123 MB for the 7,000 of Rise
         // of the Tomb Raider's first hour, and a cache dropped for its size grows to that size again): 64 KB for each.
-        if (cache_good && cached.size() > (own_caches ? size_t{128} << 20 : std::max(size_t{128} << 20, (p.recipes.size() + mark.programs) * (size_t{64} << 10)))) {
+        if (cache_good && cached.size() > (own_caches ? size_t{128} << 20 : std::max<size_t>(size_t{128} << 20, (p.recipes.size() + mark.programs) * (size_t{64} << 10)))) {
             std::fprintf(stderr, "[xenos] the driver caches have grown to %.0f MB: dropped, grown again from this run\n", cached.size() / 1048576.0);
             cache_good = false;
         }
