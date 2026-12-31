@@ -388,8 +388,18 @@ private:
     // 490, 794, 835 and 6.9 s; the draw's own 485, 745, 743 and 8.4 s; both with three threads for such work.)
     // XBOX360_GENERAL_FIRST=0: the long ones alone.
     bool general_first{}, general_always{};
+    // Where every pipeline is built whole a general variant keeps its draw's early tests (general_keeps), so a program drawn
+    // both with the alpha test and without has two. XBOX360_GENERAL_EARLY=0 (a test's): one, without them.
+    static inline u32 general_keeps{};
+    // (Whether a recipe writes any colour: with the early tests and none written its pipeline has no pixel stage, draws_pixels.)
+    static bool writes_colour(const recipe &r) {
+        u32 written = 0;
+        for (u32 i = 0; i < 4; ++i)
+            if (r.color[i]) written |= r.mask >> (4 * i) & 0xf;
+        return written != 0;
+    }
     static recipe general_of(recipe r) {
-        r.depth_export &= ~NAMED;
+        r.depth_export &= ~(NAMED & ~general_keeps);
         r.fetches = {};
         r.vs_guards = r.ps_guards = 0;
         return r;
@@ -530,6 +540,7 @@ private:
     std::unordered_set<u64> rectangles_warmed; // the forms compiled so, or queued to be
     [[nodiscard]] recipe open_of(const recipe &from) const {
         recipe r = general_of(from);
+        r.depth_export &= ~NAMED;
         r.prim = r.prim == 8 ? 8 : r.prim == 1 ? 1 : r.prim == 2 || r.prim == 3 ? 2 : 4;
         r.mode &= 8;
         r.depth = r.mask = r.restart = r.wire = 0;
@@ -635,6 +646,7 @@ private:
         needed_mark *mark{}; // its whole one's, not built yet
         u64 cost{};          // of one draw with it, for that
         bool states{};       // without fast_linking: it leaves its state to the draw (general_open)
+        u64 early{};         // p is the general variant without the early tests: the key of the one with them, not built yet (general_keeps)
     };
     void open_drawn(linked_one &l, u64 key, const XBOX360::XENOS::render_command &c);
     std::unordered_map<u64, linked_one> linked;

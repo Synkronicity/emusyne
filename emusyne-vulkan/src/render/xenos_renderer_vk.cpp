@@ -1470,6 +1470,7 @@ bool xenos_renderer::setup(vk_context *context) {
     inputs_kept = general_first && !(test_env("XBOX360_INPUTS_KEPT") && test_env("XBOX360_INPUTS_KEPT")[0] == '0');
     general_open = inputs_kept && !fast_linking && vk->dynamic_topology && !(test_env("XBOX360_GENERAL_OPEN") && test_env("XBOX360_GENERAL_OPEN")[0] == '0');
     general_mode_kept = vk->depth_clamp ? 8 : 0x18;
+    general_keeps = general_first && tests_early && !(test_env("XBOX360_GENERAL_EARLY") && test_env("XBOX360_GENERAL_EARLY")[0] == '0') ? EARLY_TESTS : 0;
     // There a pair's general variant takes its vertex program's open layout as well (general_at): one module for all the layouts
     // the game binds that program with, compiled from the program as it is on the game's disc or in its memory, before its draw
     // (warm_ahead). XBOX360_OPEN_LAYOUT=1 (a test's, so far).
@@ -3939,7 +3940,7 @@ VkFramebuffer xenos_renderer::framebuffer_for(const colors &color, const target 
 
 std::array<u16, 32> xenos_renderer::slot_codes(const X::shader &s, const fetch_codes &fetches, u32 depth_export) {
     std::array<u16, 32> slots{};
-    if (s.pixel && !(depth_export & (NAMED | SLOTS_ANY)) && !fetches[0]) { // a general variant's
+    if (s.pixel && !(depth_export & ((NAMED & ~general_keeps) | SLOTS_ANY)) && !fetches[0]) { // a general variant's
         slots.fill(xenos_shader_generator::FETCH_COMMON);
         return slots;
     }
@@ -4225,6 +4226,8 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
                     linked.erase(at);
                     return pipelines[key] = p;
                 }
+                if (at->second.early)
+                    if (const VkPipeline p = pack_built(at->second.early)) at->second.p = pipelines[at->second.early] = p, at->second.early = 0;
                 at->second.seen = batch_builds;
             }
             general_draws += at->second.open, stageless_draws += at->second.stageless;
@@ -4325,6 +4328,13 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
     bool plain_open = false;
     if (general && !plain_pipeline && any_key != key)
         if (const auto found = pipelines.find(any_key); found != pipelines.end()) plain_pipeline = found->second, plain_open = any_open;
+    // (Its general variant without the early tests, built for a draw with the alpha test on: the same pixels, until the early one is.)
+    bool late_general = false;
+    if (with_general && !plain_pipeline && any_key != key && (any.depth_export & general_keeps)) {
+        recipe late = any;
+        late.depth_export &= ~EARLY_TESTS;
+        if (const auto found = pipelines.find(late.key()); found != pipelines.end()) plain_pipeline = found->second, plain_open = any_open, late_general = true;
+    }
     // One a compile thread is building is waited for a moment only where the draw would be left out. With the interpreter
     // it is drawn meanwhile: a pipeline takes tens to hundreds of ms to build, so the moment ended without it for nearly
     // every draw, and each draw of a state being built waited one (2 ms asked last 13-16 ms on Windows: five draws of
@@ -4349,7 +4359,14 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
         if (!r.wire) pack_note(r, *c.vs, *c.ps);
         if (plain_pipeline) {
             general_draws += general;
+            // (The late one: the early one is asked for, and takes its place when the threads have built some.)
+            u64 early_key = 0;
+            if (late_general) {
+                if (const VkPipeline early = pack_general(any, *c.vs, *c.ps)) plain_pipeline = pipelines[any_key] = early;
+                else early_key = any_key;
+            }
             linked[key] = {plain_pipeline, batch_builds, general, stageless};
+            linked[key].early = early_key;
             if (plain_open) linked[key].states = true, open_given = whole_given = true, open_state = r;
             return plain_pipeline;
         }

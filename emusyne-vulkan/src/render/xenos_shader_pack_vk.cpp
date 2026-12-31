@@ -1443,7 +1443,7 @@ void xenos_renderer::open_pack() {
     // The general variants first (they name no slot's conversion): one stands in for each of a program's others not built yet.
     std::vector<const recipe *> order;
     order.reserve(p.recipes.size());
-    const auto names_none = [](const recipe &r) { return !r.fetches[0] && !(r.depth_export & NAMED); };
+    const auto names_none = [](const recipe &r) { return !r.fetches[0] && !(r.depth_export & (NAMED & ~general_keeps)); };
     for (const bool general : {true, false})
         for (const recipe &r : p.recipes)
             if (names_none(r) == general) order.push_back(&r);
@@ -2391,6 +2391,8 @@ void xenos_renderer::warm_ahead() {
         }
         r.ps = program.ps->hash, r.interpolators = program.interpolators, r.param_gen = program.param_gen;
         r.depth_export = (program.ps->program.exports_depth ? 1u : 0u) | (inputs_kept ? INPUTS_KEPT : 0u);
+        // (With the early tests where its draws can have them: the alpha test, which takes them away, is the draw's.)
+        if (general_keeps && writes_colour(r) && early_possible(r.depth_export, r.mode, program.ps->kills)) r.depth_export |= EARLY_TESTS;
         if (!seen) bare_too(r), rectangles_too(r); // (its vertex program is a form then)
         general_opened(r); // (the pipeline a draw's general variant is: its state the draw's)
         // The interpreter's vertex stage beside such a pixel program, once for each of its two kinds (general_mixed).
@@ -2484,6 +2486,7 @@ void xenos_renderer::build_ahead() {
         r = general_of(r);
         r.ps = program.ps->hash, r.interpolators = program.interpolators, r.param_gen = program.param_gen;
         r.depth_export = program.ps->program.exports_depth ? 1 : 0;
+        if (general_keeps && writes_colour(r) && early_possible(r.depth_export, r.mode, program.ps->kills)) r.depth_export |= EARLY_TESTS;
         formats color{};
         for (u32 i = 0; i < 4; ++i) color[i] = static_cast<VkFormat>(r.color[i]);
         const VkRenderPass pass = pass_for(color, r.msaa);
