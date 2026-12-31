@@ -1013,18 +1013,26 @@ VkSampler NVxx_renderer::get_sampler_biased(const NVxx::graphics::tex_stage_t &s
     info.addressModeU = address(stage.address & 0xf);
     info.addressModeV = address(stage.address >> 8 & 0xf);
     info.addressModeW = address(stage.address >> 16 & 0xf);
+    info.minLod = mipmapped ? static_cast<f32>(stage.control0 >> 18 & 0xfff) / 256.0f : 0.0f;
+    // Without mipmaps the texture's first level, still with a level of detail over 0 for the host to take MIN's
+    // filter by: one clamped to 0 is magnified.
+    info.maxLod = mipmapped ? std::max(info.minLod, static_cast<f32>(stage.control0 >> 6 & 0xfff) / 256.0f) : 0.25f;
     // Metal's samplers have an LOD bias on its newest GPUs only: nvxx.frag adds it on the others.
     if (ctx->sampler_lod_bias) {
         const f32 bias = static_cast<f32>(static_cast<i32>(bias_bits ^ 0x1000) - 0x1000) / 256.0f,
                   limit = ctx->props.limits.maxSamplerLodBias;
         info.mipLodBias = std::clamp(bias, -limit, limit);
-        if (info.mipLodBias != bias)
-            report_unmodelled("NVxx renderer", "texture LOD bias past the device's limit (FILTER bits 12:0)", bias_bits);
+        if (info.mipLodBias != bias) {
+            // A bias of -12 or less takes the level of detail to the least one allowed wherever a pixel covers fewer than
+            // 4,096 texels across, the largest texture whole: the sampler is held at that level, which needs no bias and
+            // is the same on every device. (Enter the Matrix sets -16, FILTER's least; M4 and NVIDIA samplers stop short.)
+            if (bias <= -12.0f) {
+                info.mipLodBias = 0.0f;
+                info.maxLod = info.minLod;
+            } else
+                report_unmodelled("NVxx renderer", "texture LOD bias past the device's limit (FILTER bits 12:0)", bias_bits);
+        }
     }
-    info.minLod = mipmapped ? static_cast<f32>(stage.control0 >> 18 & 0xfff) / 256.0f : 0.0f;
-    // Without mipmaps the texture's first level, still with a level of detail over 0 for the host to take MIN's
-    // filter by: one clamped to 0 is magnified.
-    info.maxLod = mipmapped ? std::max(info.minLod, static_cast<f32>(stage.control0 >> 6 & 0xfff) / 256.0f) : 0.25f;
     info.borderColor = border_color;
     if (const u32 aniso = stage.control0 >> 4 & 3; aniso && ctx->sampler_anisotropy) {
         info.anisotropyEnable = VK_TRUE;
