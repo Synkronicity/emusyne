@@ -3926,13 +3926,21 @@ std::array<u16, 32> xenos_renderer::slot_codes(const X::shader &s, const fetch_c
 }
 
 std::span<const u32> xenos_renderer::with_textures(std::span<const u32> code) {
-    if (texture_bindings == TEXTURE_BINDINGS) return code;
-    std::vector<u32> &fit = fitted.emplace_back(code.begin(), code.end());
-    u32 constant = 0;
-    for (size_t at = 5; at < fit.size() && fit[at] >> 16; at += fit[at] >> 16) {
-        u32 *w = &fit[at];
-        if (w[0] == (4u << 16 | 71) && w[2] == 1 && w[3] == 0) constant = w[1];         // OpDecorate SpecId 0: XENOS_TEXTURES
-        else if (constant && w[0] == (4u << 16 | 50) && w[2] == constant) w[3] = texture_bindings; // OpSpecConstant
+    // The array's length as a plain constant: a specialization constant left in a module is a driver's to look at with each pipeline.
+    std::vector<u32> &fit = fitted.emplace_back(code.begin(), code.begin() + 5);
+    fit.reserve(code.size());
+    u32 length = 0;
+    for (size_t at = 5; at < code.size() && code[at] >> 16; at += code[at] >> 16) {
+        const u32 *w = &code[at];
+        if (w[0] == (4u << 16 | 71) && w[2] == 1 && w[3] == 0) { // OpDecorate SpecId 0: XENOS_TEXTURES
+            length = w[1];
+            continue;
+        }
+        fit.insert(fit.end(), w, w + (w[0] >> 16));
+        if (length && w[0] == (4u << 16 | 50) && w[2] == length) { // OpSpecConstant: an OpConstant
+            fit[fit.size() - 4] = 4u << 16 | 43;
+            fit.back() = texture_bindings;
+        }
     }
     return fit;
 }
