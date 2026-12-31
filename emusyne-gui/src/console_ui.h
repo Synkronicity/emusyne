@@ -187,7 +187,7 @@ struct console_ui {
     void notify(std::string text) { show_toast(std::move(text)); toast_until += 3.0; }
 
 private:
-    enum class screen { home, games, search_all, settings, audio_settings, other_settings, controllers, hotkeys, xbox_saves, systems, mapping_all,
+    enum class screen { home, games, search_all, settings, audio_settings, other_settings, controllers, hotkeys, xbox_saves, x360_content, systems, mapping_all,
                         mapping_type };
     struct nav_input {
         bool up{}, down{}, left{}, right{}, accept{}, back{}, tab_prev{}, tab_next{}, alt{}, alt2{};
@@ -195,6 +195,7 @@ private:
         bool search{};                     // View: the games list's search, or from the home every system's
         bool favorite{};                   // Menu: the focused system or game a favorite, or not
         bool sort{};                       // R3: the next order of the systems or the games
+        bool content{};                    // L3: the focused Xbox 360 game's title updates and downloads
         bool step_back{};                  // a right click: a setting's previous value
     };
     // A home tile: a system, or with more than five systems offered, a maker and its systems.
@@ -529,6 +530,13 @@ private:
     // A save already on the disk asks Replace, Keep both or Cancel.
     void render_xbox_saves(imgui_emusyne_app &app, ImDrawList *dl, float s, const nav_input &nav, float x0, float y0,
                            float x1, float y1);
+    // An Xbox 360 game's title updates and downloads (xbox360_title_updates_page), from its row in the games list.
+    void open_x360_content(imgui_emusyne_app &app, const game_entry &game);
+    void render_x360_content(imgui_emusyne_app &app, ImDrawList *dl, float s, const nav_input &nav, float x0, float y0,
+                             float x1, float y1);
+    int content_focus{};
+    float content_scroll{};
+    std::string content_game; // its name in the list
     void render_xbox_saves_answer(imgui_emusyne_app &app, const nav_input &nav);
     void render_xbox_saves_delete(imgui_emusyne_app &app, const nav_input &nav);
     int saves_focus{};

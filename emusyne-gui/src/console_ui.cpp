@@ -489,7 +489,8 @@ console_ui::nav_input console_ui::read_nav(bool keyboard, bool letters_type) {
         n.search = !typing && (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_F) || pressed(ImGuiKey_Slash));
         n.favorite = ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_D);
         n.sort = ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_J);
-        key_used |= n.alt2 || n.search || n.favorite || n.sort;
+        n.content = ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_U);
+        key_used |= n.alt2 || n.search || n.favorite || n.sort || n.content;
     }
     bool pad_used = false;
     for (int p = 0; p < gp::count(); ++p) {
@@ -512,6 +513,7 @@ console_ui::nav_input console_ui::read_nav(bool keyboard, bool letters_type) {
         n.search |= pressed(SDL_GAMEPAD_BUTTON_BACK);
         n.favorite |= pressed(SDL_GAMEPAD_BUTTON_START);
         n.sort |= pressed(SDL_GAMEPAD_BUTTON_RIGHT_STICK);
+        n.content |= pressed(SDL_GAMEPAD_BUTTON_LEFT_STICK);
         // A trigger pulled past halfway (each pull once).
         const bool lt = gp::axis_idx(p, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 0.5f, rt = gp::axis_idx(p, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 0.5f;
         if (p < 8) {
@@ -535,6 +537,7 @@ console_ui::nav_input console_ui::read_nav(bool keyboard, bool letters_type) {
         n.search |= scripted.search;
         n.favorite |= scripted.favorite;
         n.sort |= scripted.sort;
+        n.content |= scripted.content;
         n.letter_prev |= scripted.letter_prev;
         n.letter_next |= scripted.letter_next;
         pad_used = true;
@@ -571,6 +574,7 @@ console_ui::nav_input console_ui::read_nav(bool keyboard, bool letters_type) {
     n.search |= clicked.search;
     n.favorite |= clicked.favorite;
     n.sort |= clicked.sort;
+    n.content |= clicked.content;
     clicked = {};
     if (pad_used) keys_last = false;
     else if (key_used) keys_last = true;
@@ -593,6 +597,7 @@ bool console_ui::script_pad(std::string_view button) {
     else if (button == "view") n.search = true;
     else if (button == "menu") n.favorite = true;
     else if (button == "r3") n.sort = true;
+    else if (button == "l3") n.content = true;
     else if (button == "up") n.up = true;
     else if (button == "down") n.down = true;
     else if (button == "left") n.left = true;
@@ -685,6 +690,7 @@ void console_ui::press_hint(const char *button) {
     else if (b == "View") clicked.search = true;
     else if (b == "Menu") clicked.favorite = true;
     else if (b == "R3") clicked.sort = true;
+    else if (b == "L3") clicked.content = true;
 }
 
 // The search takes the keys: SDL's text (a Steam Deck shows its keyboard), and `typed` the letter or digit
@@ -1675,6 +1681,101 @@ void console_ui::open_audio_advanced(imgui_emusyne_app &app) {
     menu_focus = 0;
     resume_on_close = true;
     resume_pending = false;
+}
+
+// ── An Xbox 360 game's title updates and downloads ───────────────────────────────
+
+void console_ui::open_x360_content(imgui_emusyne_app &app, const game_entry &game) {
+    xbox360_title_updates_page &page = app.xbox360_updates;
+    page.message.clear();
+    page.failed = false;
+    page.choose_disc(app, game.path);
+    content_game = game.label;
+    content_focus = 0;
+    content_scroll = 0;
+    current = screen::x360_content;
+}
+
+void console_ui::render_x360_content(imgui_emusyne_app &app, ImDrawList *dl, float s, const nav_input &nav, float x0,
+                                     float y0, float x1, float y1) {
+    using row_t = xbox360_title_updates_page::game_row;
+    xbox360_title_updates_page &page = app.xbox360_updates;
+    page.collect(app); // a finished listing or download
+    const std::vector<row_t> rows = page.game_rows(app);
+    const int count = static_cast<int>(rows.size());
+    const auto focusable = [&](int i) { return i >= 0 && i < count && rows[static_cast<size_t>(i)].can_choose(); };
+    // The rows change under the focus (a listing comes, a download ends): the nearest one that can be chosen.
+    content_focus = std::clamp(content_focus, 0, std::max(0, count - 1));
+    for (int off = 0; off < count && !focusable(content_focus); ++off) {
+        if (focusable(content_focus + off)) content_focus += off;
+        else if (focusable(content_focus - off)) content_focus -= off;
+    }
+    const auto move = [&](int d) {
+        for (int i = content_focus + d; i >= 0 && i < count; i += d)
+            if (focusable(i)) { content_focus = i; return; }
+    };
+    if (nav.up) move(-1);
+    if (nav.down) move(1);
+
+    const float message_h = page.message.empty() ? 0.0f : 30 * s + text_size(19 * s, page.message.c_str(), x1 - x0 - 48 * s).y;
+    const float list_y1 = y1 - message_h, view = list_y1 - y0;
+    const float row_h = 56 * s, heading_h = 48 * s, note_h = 40 * s;
+    std::vector<float> tops(rows.size());
+    float y = 0;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        tops[i] = y;
+        y += rows[i].kind == row_t::heading ? heading_h : rows[i].kind == row_t::note ? note_h : row_h;
+    }
+    float follow = content_scroll;
+    if (focusable(content_focus)) {
+        const float top = tops[static_cast<size_t>(content_focus)], bottom = top + row_h;
+        if (top - heading_h < follow) follow = std::max(0.0f, top - heading_h);
+        if (bottom > follow + view) follow = bottom - view;
+    }
+    const ImVec4 accent = family_color("xbox360");
+    constexpr int list_id = 32;
+    scroll_bar(dl, s, list_id, x1 - 9 * s, y0, list_y1, y, content_scroll, scaled(accent, 1.0f));
+    scroll_view(list_id, wheel, content_scroll, follow, y - view, row_h);
+
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+    const bool click = left_click();
+    bool chosen = nav.accept && focusable(content_focus);
+    dl->PushClipRect({x0, y0}, {x1, list_y1}, true);
+    for (int i = 0; i < count; ++i) {
+        const row_t &row = rows[static_cast<size_t>(i)];
+        const float top = y0 + tops[static_cast<size_t>(i)] - content_scroll;
+        if (top > list_y1 || top + row_h < y0) continue;
+        if (row.kind == row_t::heading) {
+            text(dl, 16 * s, {x0 + 24 * s, top + 22 * s}, scaled(accent, 1.0f), row.label.c_str());
+            continue;
+        }
+        if (row.kind == row_t::note) {
+            text_fit(dl, 19 * s, {x0 + 24 * s, top + 8 * s}, COL_DIM, row.label, x1 - x0 - 48 * s);
+            continue;
+        }
+        const ImVec2 a{x0 + 12 * s, top + 2 * s}, b{x1 - 12 * s, top + row_h - 4 * s};
+        const bool over = mouse_here && mouse.x >= a.x && mouse.x < b.x && mouse.y >= a.y && mouse.y < b.y &&
+                          mouse.y >= y0 && mouse.y < list_y1;
+        if (over && (mouse_moved || wheel_view)) content_focus = i;
+        if (over && click) content_focus = i, chosen = true;
+        const bool focused = i == content_focus;
+        dl->AddRectFilled(a, b, focused ? COL_PANEL_FOCUS : COL_PANEL, 8 * s);
+        if (focused) dl->AddRectFilled(a, {a.x + 5 * s, b.y}, scaled(accent, 1.0f), 8 * s, ImDrawFlags_RoundCornersLeft);
+        const float text_y = top + (row_h - 2 * s - 22 * s) * 0.5f, value_room = (b.x - a.x) * 0.36f;
+        text_fit(dl, 22 * s, {a.x + 22 * s, text_y}, focused ? COL_TEXT : COL_DIM, row.label, b.x - a.x - value_room - 40 * s);
+        if (!row.value.empty()) {
+            const float w = std::min(text_size(20 * s, row.value.c_str()).x, value_room);
+            text_fit(dl, 20 * s, {b.x - 20 * s - w, text_y + 1 * s}, row.on ? scaled(accent, 1.0f) : COL_DIM, row.value, value_room);
+        }
+    }
+    dl->PopClipRect();
+    if (!page.message.empty())
+        text(dl, 19 * s, {x0 + 24 * s, list_y1 + 14 * s}, page.failed ? rgba(255, 140, 90) : rgba(140, 220, 140),
+             page.message.c_str(), x1 - x0 - 48 * s);
+    const bool is_switch = focusable(content_focus) && rows[static_cast<size_t>(content_focus)].kind == row_t::download;
+    const bool is_on = is_switch && rows[static_cast<size_t>(content_focus)].on;
+    draw_footer(dl, s, {{"B", "Back"}, {"A", !is_switch ? "Choose" : is_on ? "Turn off" : "Turn on"}});
+    if (chosen && focusable(content_focus)) page.choose_row(app, rows[static_cast<size_t>(content_focus)]);
 }
 
 // ── Game saves (the Xbox's) ─────────────────────────────────────────────────────────────────────
@@ -4823,10 +4924,12 @@ void console_ui::render_games(imgui_emusyne_app &app, ImDrawList *dl, float s, c
     // The list's own keys (not the search's or the strip's): its order, and the focused game a favorite or not.
     const bool list_keys = !search_typing && !in_strip;
     const int focused_game = rows[games_focus];
+    const bool has_content = focused_game >= 0 && f.id.value == "xbox360" && !list[focused_game].machine;
     if (search_typing) draw_footer(dl, s, {{"B", "Clear search"}, {"A", "Play"}});
     else if (in_strip) draw_footer(dl, s, {{"B", "Back"}, {"A", "To the games"}});
     else {
         std::vector<std::pair<const char *, const char *>> hints{{"R3", sort_hint(sort_of(app, false))}};
+        if (has_content) hints.push_back({"L3", "Updates and DLC"});
         if (focused_game >= 0) hints.push_back({"Menu", order.favorite[focused_game] ? "Unfavorite" : "Favorite"});
         hints.insert(hints.end(), {{"Y", "Add folder"}, {"X", "Rescan"}, {"View", "Search"}});
         if (!scope) hints.push_back({"B", "Systems"});
@@ -4973,6 +5076,10 @@ void console_ui::render_games(imgui_emusyne_app &app, ImDrawList *dl, float s, c
     dl->PopClipRect();
     focus_game = rows[games_focus];
     if (list_keys && nav.sort) step_sort(app, false);
+    if (list_keys && nav.content && has_content) {
+        open_x360_content(app, list[focused_game]);
+        return;
+    }
     if (favorite && rows[games_focus] >= 0) {
         const game_entry &g = list[rows[games_focus]];
         const bool now = !order.favorite[rows[games_focus]];
@@ -5166,6 +5273,12 @@ void console_ui::render(imgui_emusyne_app &app) {
                           vp->Pos.y + vp->Size.y - 64 * s);
         break;
     }
+    case screen::x360_content:
+        if (nav.back) { current = screen::games; break; }
+        draw_header(dl, s, "Updates and DLC", content_game.c_str(), -1);
+        render_x360_content(app, dl, s, nav, vp->Pos.x + 16 * s, vp->Pos.y + 100 * s, vp->Pos.x + vp->Size.x - 16 * s,
+                            vp->Pos.y + vp->Size.y - 64 * s);
+        break;
     case screen::mapping_all: case screen::mapping_type: {
         if (nav.back) { current = screen::controllers; settings_focus = 0; list_scroll = 0; break; }
         const device_type_description *type = current == screen::mapping_type

@@ -417,6 +417,109 @@ void xbox360_title_updates_page::collect(imgui_emusyne_app &app) {
     sync(app, kept.info.title_id);
 }
 
+std::vector<xbox360_title_updates_page::game_row> xbox360_title_updates_page::game_rows(imgui_emusyne_app &app) {
+    std::vector<game_row> rows;
+    const auto add = [&](game_row::kind_t kind, std::string label, std::string value = {}, bool on = false) -> game_row & {
+        game_row row;
+        row.kind = kind;
+        row.label = std::move(label);
+        row.value = std::move(value);
+        row.on = on;
+        return rows.emplace_back(std::move(row));
+    };
+    if (!disc_known) {
+        add(game_row::note, "This game's disc could not be read: " + (disc_error.empty() ? std::string("no disc") : disc_error) + ".");
+        return rows;
+    }
+    const u32 title = disc_title.title_id;
+    const gc::wanted want = gc::wanted_for(library_root(app), library, title);
+    add(game_row::heading, "TITLE UPDATE");
+    add(game_row::no_update, "No title update", want.update ? "" : "In use", !want.update);
+    for (const gc::library_item &item : library)
+        if (item.info.title_id == title && item.info.title_update())
+            add(game_row::update, content_label(item.info) + "  (" + size_text(item.info.size) + ")", want.update == &item ? "In use" : "",
+                want.update == &item).path = item.path;
+    const int state = job.load();
+    if (state == JS_listing) {
+        add(game_row::note, "Asking XboxUnity…");
+        add(game_row::stop, "Stop");
+    } else if (state == JS_downloading) {
+        std::error_code ec;
+        std::string partial, what;
+        {
+            std::lock_guard lock(results);
+            partial = download_partial, what = downloading;
+        }
+        const u64 have = std::filesystem::exists(partial, ec) ? std::filesystem::file_size(partial, ec) : 0;
+        add(game_row::note, "Downloading " + what + ": " + size_text(have) + (download_bytes ? " of " + size_text(download_bytes) : ""));
+        add(game_row::stop, "Stop the download");
+    } else {
+        std::lock_guard lock(results);
+        const bool asked = offers_title == title;
+        u32 others = 0, listed_here = 0;
+        if (asked)
+            for (const gc::xboxunity::offer &o : offers) {
+                if (o.media_id != disc_title.media_id) {
+                    ++others;
+                    continue;
+                }
+                ++listed_here;
+                if (std::any_of(library.begin(), library.end(),
+                                [&](const gc::library_item &item) { return hex_digest(item.info.content_id) == o.content_id; }))
+                    continue;
+                add(game_row::offer, "Download update " + std::to_string(o.number) + " and use it",
+                    size_text(o.kib * 1024) + (o.uploaded.empty() ? "" : ", " + o.uploaded)).unity = o;
+            }
+        if (asked && !listed_here && others)
+            add(game_row::note, "XboxUnity's updates are for other versions of this disc.");
+        add(game_row::find, asked ? "Look on XboxUnity again" : "Find title updates on XboxUnity");
+    }
+    add(game_row::heading, "DOWNLOADABLE CONTENT");
+    bool any = false;
+    for (const gc::library_item &item : library) {
+        if (item.info.title_id != title || !item.info.downloadable()) continue;
+        any = true;
+        const bool on = std::find(want.downloads.begin(), want.downloads.end(), &item) != want.downloads.end();
+        add(game_row::download, content_label(item.info) + "  (" + size_text(item.info.size) + ")", on ? "On" : "Off", on).path = item.path;
+    }
+    if (!any) add(game_row::note, "None added for this game yet.");
+    add(game_row::add, "Add a title update or DLC file…");
+    return rows;
+}
+
+void xbox360_title_updates_page::choose_row(imgui_emusyne_app &app, const game_row &row) {
+    switch (row.kind) {
+    case game_row::heading: case game_row::note: return;
+    case game_row::no_update:
+        if (!row.on) choose_update(app, disc_title.title_id, "");
+        return;
+    case game_row::update:
+        if (const gc::library_item *item = find_item(library, row.path); item && !row.on) {
+            const std::string file = item->info.file_name;
+            choose_update(app, disc_title.title_id, file);
+        }
+        return;
+    case game_row::find:
+        message.clear();
+        find_offers(app);
+        return;
+    case game_row::stop: cancel.store(true); return;
+    case game_row::offer: download(app, row.unity, true); return;
+    case game_row::download:
+        if (const gc::library_item *item = find_item(library, row.path)) {
+            const gc::library_item chosen = *item;
+            switch_download(app, chosen, !row.on);
+        }
+        return;
+    case game_row::add: {
+        const std::string chosen = open_file_dialog("Add a title update or DLC (an Xbox 360 package file)",
+                                                    library_root(app) + "/", {}, "Package");
+        if (!chosen.empty()) add_file(app, chosen);
+        return;
+    }
+    }
+}
+
 void imgui_emusyne_app::sync_xbox360_game_content() {
     if (!fsys || !fsys->machine || !fsys->machine->devices) return;
     std::string drive, disc;
