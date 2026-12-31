@@ -787,9 +787,6 @@ i32 run_game(const run_config &input_config)
             el1::call_host_service(el1::host_service::nvxx_flush, request);
         }, honest >= 0 ? honest != 0 : xbox.honest_fences);
         g_gf3_live.wait_pipelines();
-        // NVXX_WAIT_PACK=1: the game's shader pack built before the first frame, for timed runs under the fixed clock,
-        // which reach a scene sooner than the pack's low-priority build ends.
-        if (const char *wait = test_env("NVXX_WAIT_PACK"); wait && *wait == '1') g_gf3_live.wait_shader_pack();
     }
     if (cfg.kind == jsm::XBOX && !cfg.no_render)
         static_cast<XBOX::core *>(sys)->exact_frame_output = run_option_value(cfg, "exact_frames", 1) != 0;
