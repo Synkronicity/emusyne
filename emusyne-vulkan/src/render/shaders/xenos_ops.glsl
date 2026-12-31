@@ -18,6 +18,7 @@ layout(std430, set = 0, binding = 1) readonly buffer xenos_constants_block {
     uint guards_met_hi[2];    // each stage's guards 32-63 met (guards_met: 0-31)
     uvec4 fetch_fast[32];     // each texture slot's fetch worked out once a draw (xenos_fetch_result, xenos_lod)
     uvec4 open_layout[64];    // a vertex program's fetches where its module leaves them open, two each (UCODE::open_layout)
+    uvec4 open_outs[8];       // ... and its interpolators' numbers, a byte a place (UCODE::open_layout::outs)
 } xenos_constants;
 
 // As many as the console has fetch constants, or as the device binds (xenos_renderer::with_textures writes its number here).

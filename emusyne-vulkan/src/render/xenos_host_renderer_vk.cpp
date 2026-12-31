@@ -85,6 +85,21 @@ bool xenos_host_renderer::attach(X::core &core, void (*host_call)(int (*fn)(void
         worker->settled_renderer().console_programs(cp->own_programs());
     if (const char *scan = test_env("XBOX360_SHADER_SCAN"); looks_for_programs && (scan ? scan[0] != '0' : worker->settled_renderer().wants_programs()))
         program_watcher.start(core, worker->settled_renderer());
+    // XBOX360_FOUND_LOAD=file (a test's; a game's code: under /tmp only): the programs a run found in its memory (XBOX360_FOUND_DUMP's
+    // file), as if a pass had found them now: a replay has no memory to look through.
+    if (const char *from = test_env("XBOX360_FOUND_LOAD"))
+        if (FILE *in = std::fopen(from, "rb")) {
+            std::vector<X::found_program> found;
+            u32 head[4];
+            while (std::fread(head, 4, 4, in) == 4 && head[1] && head[1] < 65536) {
+                X::found_program p{head[0] != 0, std::vector<u32>(head[1])};
+                if (std::fread(p.words.data(), 4, p.words.size(), in) != p.words.size()) break;
+                found.push_back(std::move(p));
+            }
+            std::fclose(in);
+            std::fprintf(stderr, "[xenos] %zu programs taken from %s as found in memory\n", found.size(), from);
+            worker->settled_renderer().programs_found(std::move(found), true, 0);
+        }
     machine_gone = false;
     cp->stop_readers = [this] { program_watcher.stop(), machine_gone = true; };
     cp_core.start("Xenos command processor");

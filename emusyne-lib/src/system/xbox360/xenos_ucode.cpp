@@ -270,6 +270,7 @@ struct parser {
         step s;
         s.what = step::kind::alu;
         auto &a = s.op;
+        a.at = static_cast<u16>(at);
         a.vector_dest = d[0] & 0x3f;
         a.scalar_dest = (d[0] >> 8) & 0x3f;
         a.exporting = (d[0] >> 15) & 1;
@@ -863,6 +864,35 @@ static size_t runs_end(std::span<const u32> words) {
     return end;
 }
 
+// What Direct3D leaves of a step it takes out of a bound program.
+static bool step_of_nothing(const u32 *d) { return d[0] == 0xc8000000u && !d[1] && d[2] == 0x02000000u; }
+
+bool open_layout_fits(std::span<const u32> words, const open_layout &bound, std::span<const u32> source) {
+    if (words.size() != source.size() || !bound.coarse) return false;
+    std::array<u8, 16> number;
+    number.fill(0xfe); // (not met yet)
+    for (size_t place = 0; place < bound.out_at.size(); ++place) {
+        const size_t at = 3 * size_t{bound.out_at[place]};
+        if (at + 3 > words.size()) return false;
+        const u8 kept = bound.outs[place];
+        // A step of nothing in the source is one in the bound program too.
+        if (step_of_nothing(&source[at])) {
+            if (kept != open_layout::NONE) return false;
+            continue;
+        }
+        const u32 of = source[at] & 0x3f;
+        if (!((source[at] >> 15) & 1) || of >= 16) return false;
+        if (kept != open_layout::NONE && ((source[at] ^ words[at]) & ~0x3fu || source[at + 1] != words[at + 1] || source[at + 2] != words[at + 2])) return false;
+        if (number[of] == 0xfe) number[of] = kept;
+        else if (number[of] != kept) return false;
+    }
+    // (Two of the source's under one number: not Direct3D's doing.)
+    for (u32 a = 0; a < 16; ++a)
+        for (u32 b = a + 1; b < 16; ++b)
+            if (number[a] < 16 && number[a] == number[b]) return false;
+    return true;
+}
+
 open_layout open_layout_of(std::span<const u32> words, const program &p) {
     open_layout out;
     if (p.pixel || p.memory_export) return out.why_not = "a pixel program, or one that writes memory", out;
@@ -928,9 +958,29 @@ open_layout open_layout_of(std::span<const u32> words, const program &p) {
     // Redemption's): Direct3D writes others as it binds one. No run reaches it, so it is no part of what the program does.
     if (const size_t last = words.size() / 3; last && words[3 * (last - 1)] == 0x4e4a0000u && runs_end(words) == last - 1)
         rest[3 * (last - 1) + 1] = rest[3 * (last - 1) + 2] = 0;
+    // The steps that write an interpolator, and the steps of nothing: their places, in the instructions' order.
+    out.outs.fill(open_layout::NONE);
+    out.out_of.assign(p.steps.size(), open_layout::NONE);
+    std::map<u16, u8> opens; // by instruction: the interpolator, or NONE
+    for (const step &s : p.steps) {
+        if (s.what != step::kind::alu || 3 * size_t{s.op.at} + 3 > words.size()) continue;
+        const bool nothing = step_of_nothing(&words[3 * size_t{s.op.at}]);
+        if (nothing || (s.op.exporting && s.op.vector_dest < 16)) opens[s.op.at] = nothing ? open_layout::NONE : static_cast<u8>(s.op.vector_dest);
+    }
+    if (opens.size() > open_layout::OUTS) return out.why_not = "more steps that write interpolators than the table holds", out;
+    for (const auto &[at, to] : opens) out.outs[out.out_at.size()] = to, out.out_at.push_back(at);
+    for (size_t n = 0; n < p.steps.size(); ++n)
+        if (const step &s = p.steps[n]; s.what == step::kind::alu)
+            if (const auto open = opens.find(s.op.at); open != opens.end()) out.out_of[n] = static_cast<u8>(std::distance(opens.begin(), open));
     u64 h = 0xcbf29ce484222325ull ^ 0x6f70656eu;
     for (const u32 w : rest) h = (h ^ w) * 0x100000001b3ull;
     out.hash = h ? h : 1;
+    if (!opens.empty()) {
+        for (const u16 at : out.out_at) rest[3 * size_t{at}] = 0x80000002u, rest[3 * size_t{at} + 1] = rest[3 * size_t{at} + 2] = 0;
+        u64 c = 0xcbf29ce484222325ull ^ 0x6f757473u;
+        for (const u32 w : rest) c = (c ^ w) * 0x100000001b3ull;
+        out.coarse = c ? c : 1;
+    }
     out.bound = bound;
     if (bound) out.table = std::move(table);
     return out;

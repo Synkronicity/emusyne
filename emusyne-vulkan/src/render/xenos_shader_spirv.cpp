@@ -35,7 +35,7 @@ constexpr std::string_view base_names[] = {
     "xenos_within", "xenos_within_scalar",
     "xenos_coord_texels", "xenos_coord_offset", "xenos_sample_2d", "xenos_sample_2d_level", "xenos_sample_2d_reg", "xenos_sample_2d_level_reg",
     "xenos_result_plain", "xenos_result_gamma", "xenos_result_common", "xenos_fetch_result", "xenos_quad_any", "xenos_open_run_8", "xenos_open_run_16", "xenos_open_run_32", "xenos_open_got_8",
-    "xenos_open_got_16", "xenos_open_got_32", "xenos_open_kept",
+    "xenos_open_got_16", "xenos_open_got_32", "xenos_open_kept", "xenos_open_out",
 };
 // The vector operations by their opcode (UCODE::V_*); empty where not translated.
 constexpr std::string_view vector_names[UCODE::V_COUNT] = {
@@ -611,7 +611,11 @@ u32 xenos_shader_generator::copy_in(std::vector<u32> &code, u32 &bound, const st
 std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u32 interpolators, u32 param_gen, bool kills, u64 hash,
                                                 const u16 *fetch_codes, sizes constants_are, const u64 *guards, const UCODE::open_layout *layout) const {
     if (exporter && UCODE::exports_in_loop(program)) return {};
-    if (layout && (layout->group_of.size() != program.steps.size() || !ids[open_run_8] || !ids[open_kept] || !type_void)) return {};
+    if (layout && (layout->group_of.size() != program.steps.size() || layout->out_of.size() != program.steps.size() || !ids[open_run_8] || !ids[open_kept] || !ids[open_out] || !type_void))
+        return {};
+    // With a layout, each interpolator it writes goes where the draw says (UCODE::open_layout::outs): asked at its first place.
+    std::array<u8, 18> first_place;
+    first_place.fill(UCODE::open_layout::NONE);
     u32 bound = skeleton[3];
     std::vector<u32> constants, code;
     const auto put = [](std::vector<u32> &to, u32 op, std::initializer_list<u32> operands) {
@@ -1518,6 +1522,8 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                     }
                 } else if (a.exporting) {
                     const u32 o = output_of(a.vector_dest);
+                    if (layout && !pixel && a.vector_dest < 16)
+                        first_place[o] = std::min(first_place[o], layout->out_of[static_cast<size_t>(&st - program.steps.data())]);
                     const u32 initial = initial_of(o);
                     u32 e = now(out[o] ? out[o] : initial);
                     if (vector_mask) e = masked(e, v, vector_mask);
@@ -1533,8 +1539,12 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
         }
     }
     while (!jumps.empty()) close_jump();
-    for (u32 o = 0; o < outputs; ++o)
-        if (out[o] && output_ids[o]) put(code, OpStore, {output_ids[o], out[o]});
+    for (u32 o = 0; o < outputs; ++o) {
+        if (!out[o] || !output_ids[o]) continue;
+        if (layout && o < first_place.size() && first_place[o] != UCODE::open_layout::NONE)
+            put(code, OpFunctionCall, {type_void, bound++, ids[open_out], uint_constant(first_place[o]), out[o]});
+        else put(code, OpStore, {output_ids[o], out[o]});
+    }
     put(code, OpReturn, {});
 
     std::vector<u32> made;

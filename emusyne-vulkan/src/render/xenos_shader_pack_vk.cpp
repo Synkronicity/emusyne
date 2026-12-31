@@ -1849,9 +1849,28 @@ void xenos_renderer::console_programs(std::vector<X::found_program> &&found) {
 }
 
 void xenos_renderer::note_form(const X::shader &vs) {
-    if (!open_layouts || !vs.layout.bound || !forms.try_emplace(vs.hash, vs.layout.hash).second) return;
+    if (!open_layouts || !vs.layout.bound || forms.contains(vs.hash)) return;
+    u64 form = vs.layout.hash;
+    std::vector<u32> source; // the words of the program this one is, bound with interpolators taken out (open_layout_fits)
+    // XBOX360_OPEN_OUTS=0 (tests'): each bound program its own form's, where no stored one has it.
+    static const bool fits = !(test_env("XBOX360_OPEN_OUTS") && test_env("XBOX360_OPEN_OUTS")[0] == '0');
+    if (vs.layout.coarse) {
+        const std::lock_guard guard(early.lock);
+        auto &of = early.coarse[vs.layout.coarse];
+        if (fits && !early.forms_known.contains(form))
+            for (const auto &[other, words] : of)
+                if (other != form && X::UCODE::open_layout_fits(vs.words, vs.layout, words)) {
+                    form = other, source = words;
+                    ++early.forms_fitted;
+                    std::erase_if(early.forms_missed, [&](const auto &m) { return m.hash == vs.hash; });
+                    break;
+                }
+        // (Its own words make the form's module then: one for a later program that is this one with more taken out.)
+        if (source.empty() && std::ranges::none_of(of, [&](const auto &known) { return known.first == form; })) of.emplace_back(form, vs.words);
+    }
+    forms.emplace(vs.hash, form);
     const std::lock_guard held(pack->lock);
-    pack->ahead_shaders.try_emplace(vs.layout.hash, shader_pack::packed_shader{false, vs.words});
+    pack->ahead_shaders.try_emplace(form, shader_pack::packed_shader{false, source.empty() ? vs.words : std::move(source)});
 }
 
 bool xenos_renderer::build_forms_ahead() {

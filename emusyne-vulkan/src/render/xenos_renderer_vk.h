@@ -550,6 +550,7 @@ private:
     u64 link_commands{}, link_said_draws{}, open_said_draws{}, link_said_commands{};
     std::chrono::steady_clock::time_point link_said{};
     void say_links();
+    void dump_found(); // (XBOX360_FOUND_DUMP, a test's)
     VkPipeline make_pipeline(const recipe &r, VkShaderModule vs, VkShaderModule ps, VkRenderPass pass, u32 unblended,
                              VkPipelineCache cache, VkPipelineLayout with = VK_NULL_HANDLE, bool only_held = false) const;
     // The targets of a recipe the device cannot blend into while it asks to blend (reported).
@@ -692,6 +693,11 @@ private:
             const char *why{}; // it has no form, or no table; null: not found before its draw
         };
         std::vector<laid_late> forms_missed;
+        // The programs a form's module can be made of, by their coarse form (UCODE::open_layout::coarse): each one's form and words.
+        // A bound program with interpolators taken out has no stored one's form; it takes the module of one it fits (note_form).
+        std::unordered_map<u64, std::vector<std::pair<u64, std::vector<u32>>>> coarse;
+        u64 forms_fitted{};
+        std::vector<std::pair<bool, std::vector<u32>>> found_words; // (XBOX360_FOUND_DUMP, a test's: every program found, pixel or not)
         u64 exports_queued{};
         // With open_states every pixel program found, by its outputs: looked at again when the likeliest targets change.
         std::array<std::vector<program>, 5> all;
