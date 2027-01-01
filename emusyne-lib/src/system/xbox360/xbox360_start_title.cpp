@@ -11,7 +11,6 @@
 #include <vector>
 
 #include "helpers/fatx/xbox360_content.h"
-#include "helpers/ram_write_log.h"
 #include "helpers/test_env.h"
 #include "xbox360_bus.h"
 #include "xbox360_patches.h"
@@ -88,13 +87,7 @@ bool core::start_title_call(PPC::core &c, u64 &cycles) {
         PPC::decode(PUSH_FRAME)->exec(c, PUSH_FRAME);
         if (r.pc != c.next_address(here + 4)) return true;
         const auto put = [&](u32 at, const char *text, size_t bytes) {
-            for (size_t i = 0; i < bytes; ++i) {
-                const translation t = translate(c.next_address(r.gpr[1] + at + i), access::write);
-                if (t.what != translation::kind::ram || t.physical >= RAM_SIZE) return false;
-                ram[t.physical] = static_cast<u8>(text[i]);
-                jsm::g_ram_write_log.note(ram + t.physical, 1);
-            }
-            return true;
+            return put_guest(c, r.gpr[1] + at, {reinterpret_cast<const u8 *>(text), bytes});
         };
         if (put(PATH, start_title_path.c_str(), start_title_path.size() + 1) && put(IMAGE, image, sizeof image)) {
             start_title_sp = r.gpr[1], start_title_lr = r.lr;

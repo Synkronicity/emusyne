@@ -334,6 +334,7 @@ void core::reset() {
     }
     apply_refresh();
     start_title_now = start_title_step::waiting;
+    make_profiles_now = make_profiles_step::waiting;
     gpu_io.store(0, std::memory_order_relaxed);
     smc.reset();
     sfcx.reset(nand.size());

@@ -73,11 +73,18 @@ enum class native_call : u32 {
     // hard drive is started there, by XAM's own call (core::start_title_call, xbox360_start_title.cpp). Then the
     // displaced mflr and XAM's own code.
     start_title,
+    // The 17559 XAM's XamNotifyCreateListener, which every title and the dashboard call as they start: where more controllers
+    // are connected than the hard drive has profiles, the missing ones are made there, by XAM's own code
+    // (core::make_profiles_call, xbox360_profiles.cpp). Then the displaced mflr and XAM's own code.
+    make_profiles,
 };
 // The 17559 XAM's XamLoaderGetLaunchData(buffer, bytes) (export 1A8h), XamContentLaunchImageFromFileInternal(package's path,
 // image) (257h), XamUserGetSigninState(user) (0 signed out, 1 in, 2 in to Live) and RtlSleep(ms, alertable).
 constexpr u32 XAM_GET_LAUNCH_DATA = 0x816a0430, XAM_LAUNCH_IMAGE_FROM_FILE = 0x816f0108, XAM_USER_GET_SIGNIN_STATE = 0x816dd118,
               XAM_RTL_SLEEP = 0x81721b90;
+// Its XamNotifyCreateListener(areas, largest version) (28Ah), and what its XamProfileCreate (230h) ends in, on a thread of its own, once it has
+// an XUID and a drive: (device, XUID, account, a new one rather than that there) writes the profile's package.
+constexpr u32 XAM_NOTIFY_CREATE_LISTENER = 0x816a9378, XAM_WRITE_NEW_PROFILE = 0x81686d78;
 // Spin barriers: hostcall BARRIER_CALL_BASE + n over the `std` with which the thread that finds every byte of a doubleword
 // set clears it for the others, each spinning until it reads 0 (statically linked into titles and the system's own code,
 // found by pattern: spin_barrier_clear_at). A Xenon core's two threads run side by side, so the one spinning always sees

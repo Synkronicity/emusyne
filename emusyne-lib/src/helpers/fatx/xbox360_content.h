@@ -192,9 +192,16 @@ struct installed_title {
                                            const fatx::times &stamps, const install_progress &tell, installed_title &out,
                                            std::string &error);
 [[nodiscard]] bool remove_content(fatx::volume &data, const std::string &path, std::string &error);
-// The profile on a drive that was written last (Content/<XUID>/FFFE07D1/00010000/<XUID>, a CON package): its offline
-// XUID, the folder's name in hexadecimal; 0 where the drive has none.
-[[nodiscard]] u64 last_profile(fatx::volume &data);
+// The profiles on a drive (Content/<XUID>/FFFE07D1/00010000/<XUID>, CON packages) by their offline XUIDs, the folders' names in
+// hexadecimal, the one written last first.
+[[nodiscard]] std::vector<u64> profiles(fatx::volume &data);
+// The profiles made for players 2 to 4, who had none (core::make_profiles_call), by their number: an offline XUID (its top four
+// bits 1110) no console gives, "EMUSY" in it.
+inline constexpr u64 PLAYER_PROFILE = 0xe0454d5553590000ull;
+[[nodiscard]] constexpr bool is_players_profile(u64 xuid) { return (xuid & ~u64{15}) == PLAYER_PROFILE && (xuid & 15) > 1; }
+// The one for player 1, signed in at the start: that written last, of those not made for another player; 0 where the drive has none.
+[[nodiscard]] u64 own_profile(const std::vector<u64> &all);
+[[nodiscard]] inline u64 last_profile(fatx::volume &data) { return own_profile(profiles(data)); }
 // A title's updates taken off the drive (none active then); `removed` counts them.
 [[nodiscard]] bool remove_title_updates(fatx::volume &data, u32 title_id, u32 &removed, std::string &error);
 
