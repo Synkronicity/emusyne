@@ -276,6 +276,8 @@ struct core {
             void (*wait_drawn)(void *, u64 job){};
             bool (*notify_drawn)(void *, u64 job, void (*wake)()){};
             bool (*blit_source)(void *, u32 offset, u32 pitch, u32 bytes, u32 width, u32 height, u32 &format){};
+            // Whether a linear zeta buffer of depths and stencils (Z24S8) has been drawn with there.
+            bool (*holds_zeta)(void *, u32 offset, u32 pitch){};
             void (*discard)(void *, u32 begin, u32 end){};
         } renderer;
         u32 report_serial{};
