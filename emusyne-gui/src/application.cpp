@@ -13148,6 +13148,9 @@ void imgui_emusyne_app::render_main_menu_bar()
         if ((has_sys ? which == jsm::systems::XBOX360 : console.shows_system(jsm::systems::XBOX360)) &&
             ImGui::MenuItem("Game Content", nullptr, show_xbox360_updates))
             show_xbox360_updates = !show_xbox360_updates;
+        if ((has_sys ? which == jsm::systems::XBOX360 : console.shows_system(jsm::systems::XBOX360)) &&
+            ImGui::MenuItem("Hard Drive", nullptr, show_xbox360_drives))
+            show_xbox360_drives = !show_xbox360_drives;
 #endif
 
         // Debugging (trace) toggle — mirrors the "Trace enabled" checkbox in the Play window
@@ -19317,7 +19320,12 @@ void imgui_emusyne_app::do_play()
         }
 #endif
 #if EMUSYNE_HAS_CORE(xbox360)
-        if (which == jsm::systems::XBOX360 && x360_updates_hold_launch()) return;
+        if (which == jsm::systems::XBOX360 && xbox360_drives.changing()) {
+            show_app_notice("The hard drive is being changed",
+                            "Emusyne is putting games on the Xbox 360's hard drive or taking them off. Start this game when that is done.");
+            return;
+        }
+        if (which == jsm::systems::XBOX360 && (x360_updates_hold_launch() || x360_title_install_holds_launch())) return;
 #endif
         if (fsys->machine_bundle_id.empty() && fsys->construction_request.mode) {
             const hardware_catalog &catalog = get_hardware_catalog();
@@ -21618,6 +21626,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         render_xbox_saves_window();
         render_xbox_save_manager();
         render_xbox360_title_updates_window();
+        render_xbox360_drive_window();
 #if EMUSYNE_HAS_CORE(xbox)
         render_xbox_patches_window();
 #endif
@@ -21661,6 +21670,7 @@ void imgui_emusyne_app::end_frame_ui()
     ask_xbox360();
     watch_disk_space();
     poll_x360_update();
+    poll_x360_title_install();
     render_insignia_notice();
     render_load_error();
     render_machine_stopped();

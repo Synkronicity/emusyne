@@ -123,8 +123,8 @@ bool xbox360_title_updates_page::machine_on(imgui_emusyne_app &app) const {
 }
 
 // The drive a loaded 360 holds, through that machine; else its file.
-static std::unique_ptr<gc::opened_drive> open_x360_drive(imgui_emusyne_app &app, const std::string &drive, bool writable,
-                                                         u64 offset, u64 length, std::string &error) {
+std::unique_ptr<gc::opened_drive> open_x360_drive(imgui_emusyne_app &app, const std::string &drive, bool writable,
+                                                  u64 offset, u64 length, std::string &error) {
     const full_system *fsys = app.fsys;
     if (fsys && fsys->sys && fsys->sys->kind == jsm::systems::XBOX360 && fsys->machine_disk_path == drive)
         if (std::shared_ptr<void> owner = fsys->machine_disk_owner.lock()) {

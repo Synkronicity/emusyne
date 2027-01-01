@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 #include <map>
 #include <memory>
 #include <span>
@@ -209,6 +210,12 @@ struct volume {
     [[nodiscard]] bool make_directories(std::string_view path, const times &stamps);
     [[nodiscard]] bool write_file(std::string_view path, std::span<const u8> bytes, const times &stamps,
                                   u8 attributes = 0);
+    // The same from `source`, which gives `out` from `offset` of the file's bytes on, a piece at a time: for a file too large to
+    // hold. False from it (a read that failed, a copy called off) ends the write, and the volume is as it was: the file's entry
+    // and the directories of its path come last, and its clusters are free again.
+    using file_source = std::function<bool(u64 offset, std::span<u8> out)>;
+    [[nodiscard]] bool write_file_from(std::string_view path, u64 size, const file_source &source, const times &stamps,
+                                       u8 attributes = 0);
     [[nodiscard]] bool truncate(std::string_view path, u32 size, u32 written);
     [[nodiscard]] bool remove(std::string_view path);
     [[nodiscard]] bool remove_tree(std::string_view path);
@@ -257,6 +264,9 @@ private:
     [[nodiscard]] bool link(const std::vector<u32> &clusters);
     [[nodiscard]] bool free_chain(u32 first);
     [[nodiscard]] bool write_clusters(const std::vector<u32> &clusters, std::span<const u8> bytes);
+    // Clusters just allocated, free again (no file has them yet).
+    [[nodiscard]] bool release(const std::vector<u32> &clusters);
+    [[nodiscard]] bool place_file(std::string_view path, u32 first, u32 size, const times &stamps, u8 attributes);
     [[nodiscard]] bool fill_cluster(u32 cluster, u8 value);
     [[nodiscard]] bool remove_found(const FOUND &found);
 

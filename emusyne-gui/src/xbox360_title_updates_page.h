@@ -11,6 +11,10 @@
 
 struct imgui_emusyne_app;
 
+// The drive a loaded 360 holds, through that machine; else its file.
+[[nodiscard]] std::unique_ptr<xbox360_game_content::opened_drive> open_x360_drive(imgui_emusyne_app &app, const std::string &drive,
+                                                                                bool writable, u64 offset, u64 length, std::string &error);
+
 // The Xbox 360's game content, as the full GUI's Game Content window shows it (game_content.h is the plan):
 // each game's folder in the library with its title updates (one on the drive, or none) and downloadable
 // content (each on or off), what is on the drive now, and XboxUnity's title updates for the disc, downloaded

@@ -172,6 +172,20 @@ struct installed_content {
 // only one (the title's others removed), downloadable content added beside the title's other, as a title is.
 [[nodiscard]] bool install_content(fatx::volume &data, std::span<const u8> bytes, std::string_view file_name,
                                    const fatx::times &stamps, installed_content &out, std::string &error);
+// A title's package (is_title_type) put on the drive from where it is read, a piece at a time, as some are 2 GB: its hashes
+// checked first, then its bytes copied. `tell` hears how far that is, and false from it calls the copy off. One on the drive
+// already with the same content ID is kept as it is; another copy of it under another name goes once this one is there. Nothing
+// is left of a copy that failed or was called off.
+enum class install_result : u8 { installed, there_already, called_off, failed };
+enum class install_step : u8 { checking, copying };
+using install_progress = std::function<bool(install_step step, u64 done, u64 total)>;
+struct installed_title {
+    installed_content content;
+    std::vector<std::string> replaced; // the other copies that went
+};
+[[nodiscard]] install_result install_title(fatx::volume &data, const reader &source, u64 size, std::string_view file_name,
+                                           const fatx::times &stamps, const install_progress &tell, installed_title &out,
+                                           std::string &error);
 [[nodiscard]] bool remove_content(fatx::volume &data, const std::string &path, std::string &error);
 // The profile on a drive that was written last (Content/<XUID>/FFFE07D1/00010000/<XUID>, a CON package): its offline
 // XUID, the folder's name in hexadecimal; 0 where the drive has none.
