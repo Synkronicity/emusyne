@@ -226,13 +226,13 @@ struct core {
     bool lock_free(u32 index, bool writing, u32 &value);
     [[nodiscard]] bool held() const { return waiting; }
     // Where a held ring stands: another place, another wait.
-    [[nodiscard]] u64 held_at() const { return u64{rptr} << 32 | (ib_held ? held_ib.at + 1 : 0); }
-    [[nodiscard]] bool idle() const { return (rptr == wptr && !ib_held && !run_owed && !posted.load(std::memory_order_acquire)) || halted(); }
+    [[nodiscard]] u64 held_at() const { return u64{rptr} << 32 | (held_depth ? held_ibs[0].at + 1 : 0); }
+    [[nodiscard]] bool idle() const { return (rptr == wptr && !held_depth && !run_owed && !posted.load(std::memory_order_acquire)) || halted(); }
     // Its state in a line, for a run that ends stuck (read without the lock: a debug view).
     void describe(char *out, size_t size) const {
         std::snprintf(out, size,
                       "ring base %08x rptr %x wptr %x%s%s posted %d (%x) owed %d held %d halted %d; CPU interrupts %08x (enabled %08x)",
-                      rb_base, rptr, wptr, ib_held ? " in an indirect buffer" : "", idle() ? " idle" : "",
+                      rb_base, rptr, wptr, held_depth ? " in an indirect buffer" : "", idle() ? " idle" : "",
                       static_cast<int>(posted.load()), posted_wptr.load(), static_cast<int>(run_owed), static_cast<int>(waiting),
                       static_cast<int>(halted()), cpu_int_status.load(), cpu_int_cntl);
     }
@@ -567,13 +567,15 @@ private:
     [[nodiscard]] const u8 *words_of(u32 base, u32 count) const {
         return !(base & 3) && port.ram && u64{base} + 4ull * count <= port.ram_size ? port.ram + base : nullptr;
     }
-    // An indirect buffer held at a WAIT_REG_MEM (its words from that packet on): resumed before the
-    // ring, which has moved past the packet that called it. One level deep.
-    stream held_ib{};
-    bool ib_held{};
+    // The indirect buffers a WAIT_REG_MEM holds: the one it is in (its words from that packet on), then each that called the one
+    // before (its words from the call's end on). Resumed in this order before the ring, which has moved past the packet that called
+    // the last. (The chip has two levels, CP_IB1 and CP_IB2.)
+    std::array<stream, 4> held_ibs{};
+    u32 held_depth{};
     bool run(char *why, size_t why_size);
     // Runs an indirect buffer's stream to its end or a held wait (`held`, the stream kept).
     bool run_indirect(stream &s, bool &held, char *why, size_t why_size);
+    bool hold_buffer(const stream &s, char *why, size_t why_size);
     bool read(stream &s, u32 &word, char *why, size_t why_size) {
         if (!s.words || s.at == s.end) [[unlikely]] return read_slow(s, word, why, why_size);
         __builtin_memcpy(&word, s.words + 4 * size_t{s.at}, 4);

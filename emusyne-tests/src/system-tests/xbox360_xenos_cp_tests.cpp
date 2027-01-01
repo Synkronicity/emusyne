@@ -227,6 +227,42 @@ int main() {
     check(cp.retry(why, sizeof why) && cp.idle() && cp.file[0x2003] == 6 && cp.file[0x2004] == 7,
           "the buffer's rest, then the ring's, once memory matches");
 
+    // A wait in a buffer that a buffer called (Goat Simulator's): the inner one's rest, then the outer one's, which may wait too,
+    // then the ring's.
+    {
+        u32 at = IB + 0x200;
+        const auto buffer = [&](std::initializer_list<u32> words) {
+            const u32 from = at;
+            for (const u32 v : words) put(at, v), at += 4;
+            return from;
+        };
+        constexpr u32 INNER = 0x5010, OUTER = 0x5014, FIRST = 0x2000;
+        put(INNER, 0), put(OUTER, 0);
+        for (u32 k = 0; k < 5; ++k) cp.file[FIRST + k] = 0;
+        const u32 inner = buffer({type0(FIRST + 1, 1), 1, type3(0x3c, 5), 0x13, INNER | 2, 1, 0xffffffffu, 0x10, type0(FIRST + 2, 1), 2});
+        const u32 inner_words = (at - inner) / 4;
+        const u32 outer = buffer({type0(FIRST, 1), 1, type3(0x3f, 2), inner, inner_words, type3(0x3c, 5), 0x13, OUTER | 2, 1, 0xffffffffu, 0x10,
+                                  type0(FIRST + 3, 1), 3});
+        ring(type3(0x3f, 2)); ring(outer); ring((at - outer) / 4);
+        ring(type0(FIRST + 4, 1)); ring(4);
+        const auto written = [&](u32 count) {
+            for (u32 k = 0; k < 5; ++k)
+                if ((cp.file[FIRST + k] != 0) != (k < count)) return false;
+            return true;
+        };
+        check(mmio(cp, REG::CP_RB_WPTR, n) && !cp.idle() && written(2), "a wait two buffers deep holds both and the ring");
+        check(cp.retry(why, sizeof why) && !cp.idle() && written(2), "and still does");
+        put(INNER, 1);
+        check(cp.retry(why, sizeof why) && !cp.idle() && written(3), "past it the outer buffer's own wait holds");
+        put(OUTER, 1);
+        check(cp.retry(why, sizeof why) && cp.idle() && written(5), "then the rest, in its order");
+        put(INNER, 0), put(OUTER, 1);
+        ring(type3(0x3f, 2)); ring(outer); ring((at - outer) / 4);
+        check(mmio(cp, REG::CP_RB_WPTR, n) && !cp.idle(), "the same again");
+        put(INNER, 1);
+        check(cp.retry(why, sizeof why) && cp.idle(), "the outer one's wait passing at once");
+    }
+
     // Occlusion queries with a renderer still at work (its jobs finished up to `gpu_done`). Direct3D marks a query's end
     // block (0xFFFFFEED) by MEM_WRITE, then has the GPU write its counts there: the mark must be in RAM before them, however
     // late the CP's writes are made. After them, the query reads unfinished for ever and the game waits on it.
@@ -303,6 +339,18 @@ int main() {
         check(picture() && !past(), "the third's holds for the second");
         clock += 30'000'000;
         check(cp.retry(why, sizeof why) && past(), "but not for ever");
+        // Its wait two buffers deep.
+        {
+            cp.picture_recorded();
+            ring(type0(0x2325, 1)); ring(0x6000 | 2); ring(type3(0x5b, 1)); ring(0x15);
+            put(IB + 0x400, type3(0x3f, 2)); put(IB + 0x404, IB + 0x440); put(IB + 0x408, 6);
+            put(IB + 0x440, type3(0x3c, 5)); put(IB + 0x444, 0x13); put(IB + 0x448, CALLED | 2); put(IB + 0x44c, 0); put(IB + 0x450, 0xffffffffu); put(IB + 0x454, 0x10);
+            ring(type3(0x3f, 2)); ring(IB + 0x400); ring(3);
+            ring(type0(0x2005, 1)); ring(100 + ++pictures);
+            check(mmio(cp, REG::CP_RB_WPTR, n) && !past(), "a picture's wait two buffers deep holds");
+            drawn = handed;
+            check(cp.retry(why, sizeof why) && past(), "and passes");
+        }
         drawn = handed + 100; // a GPU faster than the display
         check(picture() && past() && picture() && past() && picture() && past(), "none for a GPU that is done");
         // A frame limit: no more pictures than vertical blanks.

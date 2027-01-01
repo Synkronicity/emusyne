@@ -107,8 +107,8 @@ void core::reset() {
     posted_wptr.store(0, std::memory_order_relaxed);
     run_owed = false;
     loaded = {};
-    held_ib = {};
-    ib_held = false;
+    held_ibs = {};
+    held_depth = 0;
     commands.clear();
 }
 
@@ -468,12 +468,16 @@ bool core::run(char *why, size_t why_size) {
         std::snprintf(why, why_size, "Xenos CP: the ring run with no CP_RB_BASE");
         return false;
     }
-    if (ib_held) {
-        bool held = false;
-        stream s = held_ib;
-        ib_held = false;
-        if (!run_indirect(s, held, why, why_size)) return false;
-        if (held) {
+    if (held_depth) {
+        const auto were = held_ibs;
+        const u32 depth = std::exchange(held_depth, 0);
+        for (u32 i = 0; i < depth; ++i) {
+            bool held = false;
+            stream s = were[i];
+            if (!run_indirect(s, held, why, why_size)) return false;
+            if (!held) continue;
+            while (++i < depth)
+                if (!hold_buffer(were[i], why, why_size)) return false;
             waiting = true;
             return true;
         }
@@ -490,7 +494,7 @@ bool core::run(char *why, size_t why_size) {
             waiting = true;
             // Held in an indirect buffer: the ring goes on past the packet that called it, and
             // the buffer resumes first. Held in the ring: the wait is read again.
-            if (ib_held) rptr = s.at;
+            if (held_depth) rptr = s.at;
             break;
         }
         rptr = s.at;
@@ -509,21 +513,24 @@ bool core::indirect(u32 address, u32 dwords, bool &held, char *why, size_t why_s
     return run_indirect(s, held, why, why_size);
 }
 
+bool core::hold_buffer(const stream &s, char *why, size_t why_size) {
+    if (held_depth == held_ibs.size()) {
+        std::snprintf(why, why_size, "Xenos CP: a WAIT_REG_MEM waits in an indirect buffer more than %zu deep (%08x)", held_ibs.size(), s.base);
+        return false;
+    }
+    held_ibs[held_depth++] = s;
+    return true;
+}
+
 bool core::run_indirect(stream &s, bool &held, char *why, size_t why_size) {
     while (s.at != s.end) {
-        const u32 start = s.at;
+        const u32 start = s.at, inside = held_depth;
         if (!packet(s, held, why, why_size)) {
             return false;
         }
         if (held) {
-            if (ib_held) {
-                // Held in a buffer inside this one: this one's rest would be lost.
-                    std::snprintf(why, why_size, "Xenos CP: a WAIT_REG_MEM waits in an indirect buffer two deep (%08x): resuming there is not modelled", s.base);
-                return false;
-            }
-            s.at = start;
-            held_ib = s;
-            ib_held = true;
+            if (held_depth == inside) s.at = start; // (the wait is read again; held in a buffer this one called, that one is)
+            if (!hold_buffer(s, why, why_size)) return false;
             report_unmodelled("xenos CP", "a WAIT_REG_MEM holds an indirect buffer (resumed before the ring)");
             break;
         }
