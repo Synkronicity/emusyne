@@ -292,6 +292,8 @@ private:
     double toast_until{};
     double repeat_at[4]{};                    // up, down, left, right: when a held direction repeats
     bool held[4]{};
+    bool moved[4]{};        // the directions' moves of the frame read_nav was last called in
+    int moves_read_at{-1};  // that frame
     std::vector<std::string> scanned_family_ids;
     std::vector<std::vector<game_entry>> scanned_games;
     u32 scan_count{};                         // each list that came from the scan's thread

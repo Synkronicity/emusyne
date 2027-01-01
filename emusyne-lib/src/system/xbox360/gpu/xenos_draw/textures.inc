@@ -128,9 +128,9 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
             if (picture) *picture = {asked, t.dimension, address, bytes, unsettled_list->version_now(), out.texture_links[slot], out.texture_link_view[slot], out.texture_pending[slot]};
         };
         if ((c[0] >> 2) & 0xff) {
-            if (!texture_float_texels(c[1] & 0x3f) && !texture_float_vector(c[1] & 0x3f) && !texture_normalised(c[1] & 0x3f))
-                report_unmodelled("xenos draw", "a texture's signed, biased or gamma components: from its 8-bit unsigned texels after "
-                                            "filtering (gamma by Xenos's piecewise-linear curve; signed DXN's endpoints interpolated as unsigned)", (c[0] >> 2) & 0xff);
+            if (!texture_float_texels(c[1] & 0x3f) && !texture_float_vector(c[1] & 0x3f) && !texture_normalised(c[1] & 0x3f) && !texture_signed_bytes(c))
+                report_unmodelled("xenos draw", "a texture's biased or gamma components, or signed ones beside others: from its 8-bit unsigned texels after "
+                                            "filtering (gamma by Xenos's piecewise-linear curve)", (c[0] >> 2) & 0xff);
         }
         const u32 format = c[1] & 0x3f;
         if (format != TF_8_8_8_8 && format != TF_8 && format != TF_8_8 && !texture_as16(format) && !texture_packed16(format) && !texture_float_texels(format) && !texture_float_vector(format) &&
@@ -308,7 +308,9 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
             // (XBOX360_AS16_LINKS=0: those are decoded from the bytes). Not one whose bytes are not its picture's
             // (pending_surface::unlike): such a texture stays the bytes'.
             static const bool as16_links = !(test_env("XBOX360_AS16_LINKS") && test_env("XBOX360_AS16_LINKS")[0] == '0');
-            const auto pictured_as = [&](const pending_surface &p) {
+            // Nor one read as signed: a picture's texels are unsigned (texture_signed_bytes).
+            const auto pictured_as = [&, as_signed = texture_signed_bytes(c)](const pending_surface &p) {
+                if (as_signed) return false;
                 if (p.depth) return format == (p.depth == 2 ? TF_24_8_FLOAT : TF_24_8);
                 if (p.is_float) return format == TF_32_FLOAT;
                 return format == TF_8_8_8_8 || (as16_links && !p.unlike && format == TF_8_8_8_8_AS_16_16_16_16);

@@ -251,7 +251,8 @@ float xenos_every_predicate(const vec4 v) {
 // 0 unsigned; 1 signed (the stored byte as two's complement, over 127 and clamped at -1 unless
 // integer); 2 unsigned biased (2 v - 1); 3 gamma (xenos_gamma_to_linear). Integer:
 // the stored byte itself, not over 255. After filtering, so texels either side of 0x80 filter as
-// unsigned. Then the exponent adjust (dword 3 bits 13-18, signed): times 2^n.
+// unsigned: a texture all of whose components are signed never comes here, its image of a signed
+// format (xenos_texture.h's texture_signed_bytes). Then the exponent adjust (dword 3 bits 13-18, signed): times 2^n.
 // The renderer decodes 16:16, 16:16:16:16 and 2:10:10:10 (and as 16:16:16:16) to floats with
 // their signs and exponent adjust already; float formats (16-bit float and _EXPAND, 32-bit float,
 // 24:8 depth) carry their own sign and value, so the signs mean nothing there.

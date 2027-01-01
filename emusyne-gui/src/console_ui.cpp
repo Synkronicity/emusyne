@@ -547,13 +547,17 @@ console_ui::nav_input console_ui::read_nav(bool keyboard, bool letters_type) {
         scripted = {};
         scripted_any = false;
     }
-    // A held direction moves once, then repeats after a pause.
+    // A held direction moves once, then repeats after a pause. Read twice in a frame, by the page and then by the panel over it
+    // (show_app_notice), a move is both readers': the page lets go of its own while a panel has the buttons.
     const double now = ImGui::GetTime();
+    const bool again = std::exchange(moves_read_at, ImGui::GetFrameCount()) == ImGui::GetFrameCount();
     bool *out[4] = {&n.up, &n.down, &n.left, &n.right};
     for (int d = 0; d < 4; ++d) {
-        if (dir[d] && !held[d]) { *out[d] = true; repeat_at[d] = now + 0.35; }
-        else if (dir[d] && now >= repeat_at[d]) { *out[d] = true; repeat_at[d] = now + 0.07; }
+        bool move = again && moved[d];
+        if (dir[d] && !held[d]) { move = true; repeat_at[d] = now + 0.35; }
+        else if (dir[d] && now >= repeat_at[d]) { move = true; repeat_at[d] = now + 0.07; }
         held[d] = dir[d];
+        *out[d] = moved[d] = move;
     }
     // The keys or a controller moving the focus: the view follows it again.
     if (n.up || n.down || n.left || n.right || n.letter_prev || n.letter_next || n.tab_prev || n.tab_next) wheel_view = false;

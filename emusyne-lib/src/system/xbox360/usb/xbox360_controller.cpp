@@ -253,9 +253,12 @@ controller::controller(u32 instance) {
 
 // Where each connector is wired. No source gives it (free60 says only: two front ports and one
 // rear); the first OHCI controller's root ports 0 and 1 and the second's port 0 are taken until
-// something says otherwise.
+// something says otherwise. Which is which is chosen by the players they become: of controllers
+// there at power-on the 17559 kernel finds the first OHCI's port 1 first, then the second's port 0,
+// then the first's port 0, and numbers the players so. (With the front ports on the first's 0 and 1
+// the first controller of three was player 3.)
 void wire_controller_ports(XBOX360::core &board) {
-    static constexpr std::array<std::pair<u8, u8>, 3> wiring{{{0, 0}, {0, 1}, {1, 0}}};
+    static constexpr std::array<std::pair<u8, u8>, 3> wiring{{{0, 1}, {1, 0}, {0, 0}}};
     for (u32 n = 0; n < board.controller_ports.size(); ++n)
         board.controller_ports[n] = {&board, wiring[n].first, wiring[n].second, nullptr};
 }

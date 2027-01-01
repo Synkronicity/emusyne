@@ -225,8 +225,9 @@ u32 compressed_bytes(u32 format, u32 pitch, u32 height, bool tiled) {
 
 // A DXT5 alpha block (its two words after the swap): the eight values (0 to `top`) and the 3-bit
 // indices; the endpoints compared as stored, the steps rounded to nearest at `top`'s precision.
-static void alpha_block(u32 w0, u32 w1, u32 top, u32 values[8], u64 &bits) {
-    const u32 s0 = w0 & 0xff, s1 = (w0 >> 8) & 0xff, a0 = s0 * (top / 255), a1 = s1 * (top / 255);
+// Signed endpoints are moved up by 128 (`flip` 0x80) and come out so: their order and the steps between them are the same.
+static void alpha_block(u32 w0, u32 w1, u32 top, u32 values[8], u64 &bits, u32 flip = 0) {
+    const u32 s0 = (w0 & 0xff) ^ flip, s1 = ((w0 >> 8) & 0xff) ^ flip, a0 = s0 * (top / 255), a1 = s1 * (top / 255);
     bits = (u64{w0} >> 16) | (u64{w1} << 16);
     values[0] = a0;
     values[1] = a1;
@@ -241,7 +242,7 @@ static void alpha_block(u32 w0, u32 w1, u32 top, u32 values[8], u64 &bits) {
 
 // The blocks decoded into texels of T (u32: RGBA8; u64: RGBA16), red in the lowest component.
 template <typename T>
-static void decode_blocks(u32 format, const u8 *bytes, size_t size, u32 pitch, u32 width, u32 height, u32 endian, bool tiled, T *out) {
+static void decode_blocks(u32 format, const u8 *bytes, size_t size, u32 pitch, u32 width, u32 height, u32 endian, bool tiled, T *out, bool as_signed = false) {
     constexpr u32 shift = sizeof(T) == 8 ? 16 : 8, top = sizeof(T) == 8 ? 65535 : 255;
     const auto pack = [](u32 r, u32 g, u32 b, u32 a) { return T{r} | T{g} << shift | T{b} << (2 * shift) | T{a} << (3 * shift); };
     const u32 log2 = block_bytes_log2(format), block = 1u << log2, blocks_wide = (pitch + 3) / 4;
@@ -279,8 +280,9 @@ static void decode_blocks(u32 format, const u8 *bytes, size_t size, u32 pitch, u
             if (format == TF_DXN || format == TF_DXT3A || format == TF_DXT5A) {
                 u32 red[8]{}, green[8]{};
                 u64 red_bits = 0, green_bits = 0;
-                if (format != TF_DXT3A) alpha_block(w[0], w[1], top, red, red_bits);
-                if (format == TF_DXN) alpha_block(w[2], w[3], top, green, green_bits);
+                const u32 flip = as_signed ? 0x80 : 0;
+                if (format != TF_DXT3A) alpha_block(w[0], w[1], top, red, red_bits, flip);
+                if (format == TF_DXN) alpha_block(w[2], w[3], top, green, green_bits, flip);
                 for (u32 ty = 0; ty < 4; ++ty)
                     for (u32 tx = 0; tx < 4; ++tx) {
                         const u32 x = bx * 4 + tx, y = by * 4 + ty;
@@ -289,7 +291,7 @@ static void decode_blocks(u32 format, const u8 *bytes, size_t size, u32 pitch, u
                         const u32 r = format == TF_DXT3A ? ((t < 8 ? w[0] >> (4 * t) : w[1] >> (4 * (t - 8))) & 15) * (top / 15)
                                                          : red[(red_bits >> (3 * t)) & 7];
                         const u32 g = format == TF_DXN ? green[(green_bits >> (3 * t)) & 7] : 0;
-                        out[y * width + x] = pack(r, g, 0, top);
+                        out[y * width + x] = pack(r ^ flip, g ^ flip, 0, top);
                     }
                 continue;
             }
@@ -329,10 +331,10 @@ void untile_blocks(u32 format, const u8 *bytes, size_t size, u32 pitch, u32 x, u
 }
 
 void decode_compressed(u32 format, const u8 *bytes, size_t size, u32 pitch, u32 width, u32 height, u32 endian, bool tiled,
-                       u32 *out) {
+                       u32 *out, bool as_signed) {
     report_unmodelled("xbox360 Xenos GPU",
                       "DXT colours and alphas between the endpoints rounded to nearest (the S3TC formulas); Xenos's own rounding is not sourced");
-    decode_blocks<u32>(as16_base(format), bytes, size, pitch, width, height, endian, tiled, out);
+    decode_blocks<u32>(as16_base(format), bytes, size, pitch, width, height, endian, tiled, out, as_signed);
 }
 
 void decode_compressed16(u32 format, const u8 *bytes, size_t size, u32 pitch, u32 width, u32 height, u32 endian, bool tiled,

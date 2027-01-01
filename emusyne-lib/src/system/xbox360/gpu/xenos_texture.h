@@ -82,7 +82,24 @@ constexpr u32 TF_8 = 2, TF_1_5_5_5 = 3, TF_5_6_5 = 4, TF_6_5_5 = 5, TF_4_4_4_4 =
     const u32 signs = (fetch[0] >> 2) & 0xff;
     return (fetch[1] & 0x3f) != TF_16_16_16_16 || (fetch[3] & 1) ? 0 : !signs ? 1 : signs == 0x55 ? 2 : 0;
 }
+// A texture of 8-bit components (8, 8:8, 8:8:8:8, DXN, DXT5A) whose fetch reads every one of them as signed, normalised: held as
+// signed texels, so that what a filter blends is the signed values. Blended as unsigned and given their sign after, -1 (255) and
+// 1 came to about 128, the most negative there is: specks and contour lines over Hydro Thunder Hurricane's water, whose ripples
+// are such a texture. Not one of which some components are signed and some not.
+[[nodiscard]] constexpr bool texture_signed_bytes(const u32 *fetch) {
+    const u32 format = fetch[1] & 0x3f;
+    if ((fetch[3] & 1) || !(format == TF_8 || format == TF_8_8 || format == TF_8_8_8_8 || format == TF_DXN || format == TF_DXT5A)) return false;
+    bool any = false;
+    for (u32 i = 0; i < 4; ++i) {
+        const u32 from = (fetch[3] >> (1 + 3 * i)) & 7; // the swizzle: 0-3 a component, else a constant
+        if (from > 3) continue;
+        if (((fetch[0] >> (2 + 2 * from)) & 3) != 1) return false;
+        any = true;
+    }
+    return any;
+}
 [[nodiscard]] constexpr u64 texture_decode_bits(const u32 *fetch) {
+    if (texture_signed_bytes(fetch)) return 1;
     if (texture_sixteen_words(fetch)) return (fetch[0] >> 2) & 0xff;
     return !texture_ten_words(fetch) && texture_normalised(fetch[1] & 0x3f) ? u64{(fetch[0] >> 2) & 0xff} | u64{(fetch[3] >> 13) & 0x3f} << 8 | u64{fetch[3] & 1} << 14 : 0;
 }
@@ -168,8 +185,9 @@ u32 compressed_bytes(u32 format, u32 pitch, u32 height, bool tiled);
 // colour 1 have three colours and transparent black; DXT2/3's and DXT4/5's colour blocks always
 // have four. DXT2 and DXT4 (alpha premultiplied) decode as DXT3 and DXT5: the shader sees the
 // same texels.
+// `as_signed` (DXN, DXT5A): the endpoints signed bytes, and so the texels (texture_signed_bytes).
 void decode_compressed(u32 format, const u8 *bytes, size_t size, u32 pitch, u32 width, u32 height, u32 endian, bool tiled,
-                       u32 *out);
+                       u32 *out, bool as_signed = false);
 // The same at 16 bits a component (RGBA16, red in the low half): the endpoints widened exactly and
 // the palette's steps computed at 16 bits ("as 16:16:16:16" DXT).
 void decode_compressed16(u32 format, const u8 *bytes, size_t size, u32 pitch, u32 width, u32 height, u32 endian, bool tiled,

@@ -920,7 +920,8 @@ static int named_player_pad(const AppSettings &settings, const char *core_key, i
 
 // Each connected pad's port (0: none): the player it is named for, else its saved one unless another pad is named
 // for that, else the lowest of the system's ports no other pad has, in pad
-// order, so two new pads take two ports. The keyboard and mouse don't count; with every port taken a pad gets none.
+// order, so two new pads take two ports. The keyboard and mouse don't count; with every port taken a pad gets none,
+// or the one of a Steam Deck's own controls.
 // The running machine's ports when it is the system `core_key` names, else the catalog's.
 static std::vector<int> resolve_pad_ports(const AppSettings &settings, const char *core_key, const full_system *fsys) {
     const int pads = gp::count();
@@ -958,6 +959,16 @@ static std::vector<int> resolve_pad_ports(const AppSettings &settings, const cha
             if (port.number >= 1 && port.number <= 4 && !taken[port.number]) {
                 result[i] = port.number;
                 taken[port.number] = true;
+                break;
+            }
+    }
+    // More controllers than ports: a Steam Deck's own controls give theirs up, unless it was chosen for them (a docked Deck, three
+    // players, and an Xbox 360's three ports).
+    for (size_t own = 0; own < result.size(); ++own) {
+        if (saved[own] >= 0 || result[own] < 1 || !gp::deck_controls_idx(static_cast<i32>(own))) continue;
+        for (size_t i = 0; i < result.size(); ++i)
+            if (saved[i] < 0 && !result[i] && !gp::deck_controls_idx(static_cast<i32>(i))) {
+                result[i] = std::exchange(result[own], 0);
                 break;
             }
     }
