@@ -2,8 +2,9 @@
 // place in the frontend: a file the DVD drive is given that is not a disc but such a package is not put in the drive. The
 // frontend has put it on the hard drive (xbox360_content::install_content), where the system keeps its titles; the console
 // is set to start its dashboard, and as the dashboard comes up XAM is asked to start the title, as the dashboard asks it when
-// the player picks one (the guest patch "start of a title on the hard drive", xbox360_patches.cpp). What the system thinks of
-// the package (its signature, whom it is licensed for) is the system's affair: a title it refuses leaves the dashboard up.
+// the player picks one (the guest patch "start of a title on the hard drive", xbox360_patches.cpp). Whom the
+// package is licensed for is the system's affair: a title it refuses leaves the dashboard up. (Microsoft's signature on it is
+// passed over, for backups that lost it: "package signature" in xbox360_patches.cpp.)
 #include <cstdio>
 #include <cstring>
 #include <string>

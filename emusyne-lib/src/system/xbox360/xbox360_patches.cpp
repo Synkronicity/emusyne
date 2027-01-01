@@ -264,9 +264,29 @@ std::vector<guest_patch> make() {
                     {{0x816adb38, 0x38600000}},
                     true, true});
 
+    // Microsoft's signature on a package in the 17559 XAM (the owner's decision, 2027-01-01). Before a package is opened, 0x8167C370
+    // hashes its header's licenses and content ID (0x118 bytes from 0x22C) and has the kernel check the signature over them
+    // (0x80109C90: key 1 for LIVE, 0 for PIRS), and answers 0x80070570, ERROR_FILE_CORRUPT, where it does not hold. A backup made
+    // to run on other consoles than its own has its licenses rewritten, and no signature of Microsoft's can be over those: every
+    // such arcade title was refused. The two failure branches made nops: the package counts as the kind it says it is. What it
+    // is licensed for is still read from it as it stands (a trial is a trial, another console's license no one else's), and its
+    // content is still checked against its hashes. A console's own packages (CON) are checked as before.
+    list.push_back({"package signature (17559)", "xbox360 XAM",
+                    "Microsoft's signature on a LIVE or PIRS package (17559: 0x8167C400, 0x8167C42C) passed over: a backup whose "
+                    "licenses were rewritten cannot carry one; its licenses and hashes are read and checked as ever (the owner's "
+                    "decision, 2027-01-01)",
+                    [] {
+                        auto expect = run(0x8167c3ec, std::array<u32, 6>{0x38be0004, 0x38810060, 0x38600000, 0x483f612d, 0x2c030000, 0x418200b0});
+                        for (const auto &e : run(0x8167c418, std::array<u32, 6>{0x38be0004, 0x38810060, 0x38600001, 0x483f6101, 0x2c030000, 0x41820018}))
+                            expect.push_back(e);
+                        return expect;
+                    }(),
+                    {{0x8167c400, NOP}, {0x8167c42c, NOP}},
+                    true, true});
+
     // A title on the hard drive started at power-on (the owner's decision, 2027-01-01). The system starts a
     // disc's title by itself, or the dashboard; for a title in a package (an arcade title, a demo) it has no setting. The
-    // dashboard starts one the player picks with XAM's own call, which opens the package (its signature and its licenses
+    // dashboard starts one the player picks with XAM's own call, which opens the package (its licenses
     // looked at as ever), and has the loader end the running title and start the default.xex in it. Here the same call is made
     // for the player, once a power-on, from the dashboard's own first thread, as it asks XAM what it was started for (and, with a
     // profile to sign in, once XAM says it is in: XamUserGetSigninState and RtlSleep called in turn until then). Only
