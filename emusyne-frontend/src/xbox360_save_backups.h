@@ -15,7 +15,7 @@
 namespace xbox360_save_backups {
 
 constexpr u32 CT_saved_game = 0x00000001;
-constexpr size_t KEPT = 10; // backups of a set, of those made before a run and of those made while playing; the oldest go
+constexpr size_t KEPT = 10; // backups of a set, of those made before a run and of those made while playing; the oldest go, but for the newest whole one
 
 // Before a run everything is copied as it is. While a game plays, a set is copied once it has saved, and only where every file of it is
 // whole by its own hashes (xbox360_content::check_package): one in the middle of being written is left for the next look.
