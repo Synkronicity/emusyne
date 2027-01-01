@@ -2599,6 +2599,7 @@ void core::run_free(u64 budget) {
     }
     PPC::core &c0 = threads[0];
     tls_cpu = &c0;
+    frame_running.store(true, std::memory_order_release); // (the clock's limit past a frame's end is off: CLOCK_PAST)
     const u64 end = run_to ? run_to : machine_cycles + budget;
     static const bool debug = test_env("XBOX360_FREE_DEBUG") != nullptr;
     bool ok = true;
@@ -2677,6 +2678,8 @@ void core::run_free(u64 budget) {
         if (debug) free_debug(end);
     }
     tls_cpu = nullptr;
+    if (real_time) frame_left.store(std::max(std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire), rt_machine_at(host_clock.counter())), std::memory_order_release);
+    frame_running.store(false, std::memory_order_release);
     if (const u64 clock = rt_machine_at(host_clock.counter()); clock > machine_cycles)
         perf_late_cycles.store(clock - machine_cycles, std::memory_order_relaxed);
     else perf_late_cycles.store(0, std::memory_order_relaxed);
@@ -3898,7 +3901,13 @@ bool core::device_timeline_step(u64 &until) {
     blank_trail_now.on = blank_trail;
     free_where[DEVICE].store(4, std::memory_order_relaxed);
     const u64 frame_end = free_end.load(std::memory_order_acquire);
-    const u64 end = clock_runs_on && !free_hold.load(std::memory_order_acquire) ? frame_end + CLOCK_PAST : frame_end;
+    // The clock runs on past the frame's end: without a limit while thread 0's host is in the frame (whatever holds it
+    // there), CLOCK_PAST from where it left once it is out (a frontend that has stopped without a pause).
+    // XBOX360_CLOCK_PAST_FRAME=1 (a test switch): from the frame's end whoever is where, as before.
+    static const bool by_frame = test_env("XBOX360_CLOCK_PAST_FRAME") != nullptr;
+    const u64 past = by_frame ? frame_end + CLOCK_PAST
+                   : frame_running.load(std::memory_order_acquire) ? ~0ull : std::max(frame_end, frame_left.load(std::memory_order_acquire)) + CLOCK_PAST;
+    const u64 end = clock_runs_on && !free_hold.load(std::memory_order_acquire) ? past : frame_end;
     const u64 began = machine_cycles;
     bool ok = true;
     u64 event;

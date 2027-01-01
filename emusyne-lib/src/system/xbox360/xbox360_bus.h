@@ -666,8 +666,15 @@ struct core final : jsm_system {
     // stopped without a pause), so nothing that thread waits for (the GPU's copies) holds the machine's time, its
     // vertical blanks or its audio. A pause (free_hold) stops it. The frames stay the display's: each ends a period after
     // the last (frame_at), however late its work is done. XBOX360_CLOCK_STOPS=1: the clock stops at each frame's end.
+    // The limit counts from where thread 0's host left run_free (frame_left: the machine's time by the host's clock then),
+    // and only while it is out of it (frame_running): held inside a frame, by the renderer's work or a first start's
+    // compiles, for a second and more, it had the clock stop a quarter of a second in and the vertical blanks and the
+    // audio's milliseconds behind it come in a burst when the frame ended (a first scene with no shader cache: blanks
+    // 839 and 1,053 ms late).
     static constexpr u64 CLOCK_PAST = 3'200'000'000ull / 4;
     bool clock_runs_on{};
+    std::atomic<bool> frame_running{};
+    std::atomic<u64> frame_left{};
     u64 frame_at{}, run_to{};
     // One chunk of thread c on this host thread: false where it is stopped, suspended or parked.
     bool free_turn(PPC::core &c);
