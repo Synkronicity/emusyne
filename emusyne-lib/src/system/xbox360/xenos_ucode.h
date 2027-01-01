@@ -222,7 +222,8 @@ bool parse(std::span<const u32> words, bool pixel, program &out, char *why, size
 // So a program with them left open can be compiled ahead of its draws, each fetch taking its fields from a table by its rank: among
 // those side by side by how many others lead to its index, then by its destination register, which both have.
 struct open_layout {
-    static constexpr u32 FETCHES = 32, INDICES = 4;
+    // (64: six of the vertex programs of Rise of the Tomb Raider's opening film have more than 32, its faces'.)
+    static constexpr u32 FETCHES = 64, INDICES = 4;
     static constexpr u8 NONE = 0xff;
     u64 hash{}; // the program without those fields, the same for the loaded one and each bound one; 0: it has no such form
     // The fetches side by side that as many others lead to, in the order of their ranks: `count` places of the table from `first` on,

@@ -5641,6 +5641,9 @@ void imgui_emusyne_app::gui_mt_start()
             const std::u8string pack = fsys->game_folder(std::filesystem::path(settings.ini_folder_path()) / "shaders").u8string();
             cp.shader_pack_folder.assign(pack.begin(), pack.end());
             x360_host_renderer = new xenos_host_renderer();
+            // (Its disc's programs only where the player says so: preparing_shaders asks, when the other bars are through.)
+            x360_host_renderer->holds_disc_scan = true;
+            note_x360_disc_scan_title();
             x360_host_renderer->attach(static_cast<XBOX360::core *>(fsys->sys)->xenos_gpu.cp,
                                        !el1_requested ? nullptr : +[](int (*fn)(void *), void *context) {
                                            el1::host_call_request request{fn, context};
@@ -5658,7 +5661,8 @@ void imgui_emusyne_app::gui_mt_start()
         }
         // The machine runs once the game's saved shaders are read and its pipelines built ahead (preparing_shaders shows how
         // far they are), as the OG Xbox's. Read they must be, before any draw.
-        if (const xenos_shader_progress p = x360_host_renderer->shader_progress(); p.reading || (made_now && p.done < p.total)) {
+        if (const xenos_shader_progress p = x360_host_renderer->shader_progress();
+            p.reading || p.disc || (made_now && p.done < p.total) || x360_host_renderer->disc_scan_waits()) {
             x360_host_renderer->hurry_shaders(true);
             shaders_from_ns = SDL_GetTicksNS();
             emu_start_pending = true;
@@ -16393,7 +16397,7 @@ bool imgui_emusyne_app::preparing_shaders()
         // First the driver's saved caches (each part's bytes as it is in: a part is one call of the driver's, which compiles
         // all its shaders), then the pipelines the game drew with before, one by one; those may go on behind the game.
         const xenos_shader_progress p = x360_host_renderer->shader_progress();
-        done = !p.reading && p.done >= p.total;
+        done = !p.reading && !p.disc && p.done >= p.total;
         // (The interpreter's draw for whatever is not built: made while a game runs they would take the time of its own.)
         may_skip = !p.reading && !p.general;
         const unsigned seconds = static_cast<unsigned>((SDL_GetTicksNS() - shaders_from_ns) / 1'000'000'000ull);
@@ -16403,8 +16407,13 @@ bool imgui_emusyne_app::preparing_shaders()
             note = "";
 #endif
             snprintf(count, sizeof(count), "%.0f / %.0f MB, %u s", p.done / 1048576.0, p.total / 1048576.0, seconds);
+        } else if (p.disc) {
+            // (Once a game, or after an update: what its disc holds is compiled before the first picture, not in the middle of play.)
+            title = "Reading this game's shaders from its disc...", note = p.general ? "" : "Or start now: they are built as the game runs.";
+            snprintf(count, sizeof(count), "%.0f / %.0f MB, %u s", p.done / 1048576.0, p.total / 1048576.0, seconds);
         } else {
-            title = "Preparing shaders...", note = p.general ? "Only the first time after an update." : "Or start now: those left are built as the game runs.";
+            title = x360_disc_scanning ? "Building this game's shaders from its disc..." : "Preparing shaders...";
+            note = p.general ? "Only the first time after an update." : "Or start now: those left are built as the game runs.";
             snprintf(count, sizeof(count), "%llu / %llu, %u s", static_cast<unsigned long long>(p.done), static_cast<unsigned long long>(p.total), seconds);
         }
         part = p.total ? static_cast<float>(static_cast<double>(p.done) / static_cast<double>(p.total)) : 0.0f;
@@ -16434,6 +16443,8 @@ bool imgui_emusyne_app::preparing_shaders()
     }
     if (!done) return true;
 #if EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN)
+    // The other bars are through: the game's disc, where its player is asked now or has said yes (xbox360_disc_scan_ask.cpp).
+    if (which == jsm::systems::XBOX360 && x360_host_renderer && x360_disc_scan_holds_start()) return true;
     if (which == jsm::systems::XBOX360 && x360_host_renderer) x360_host_renderer->hurry_shaders(false);
 #endif
     emu_start_pending = false;

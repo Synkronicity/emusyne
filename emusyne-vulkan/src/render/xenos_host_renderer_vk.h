@@ -39,6 +39,14 @@ struct xenos_host_renderer {
     bool attach(XBOX360::XENOS::core &cp, void (*call_host)(int (*fn)(void *), void *context) = nullptr, bool background = false);
     [[nodiscard]] xenos_shader_progress shader_progress() const { return worker ? worker->settled_renderer().shader_progress() : xenos_shader_progress{}; }
     void hurry_shaders(bool on) { if (worker) worker->settled_renderer().hurry_pack(on); }
+    // The game's disc is read for the programs it holds as the renderer attaches (program_watch::read_disc). A frontend that
+    // asks its player first sets holds_disc_scan before attach: disc_scan_waits then says whether there is a disc not read
+    // yet, and scan_disc begins the read (shader_progress shows it) or leave_disc leaves it unread at this start.
+    bool holds_disc_scan{};
+    [[nodiscard]] bool disc_scan_waits() const { return disc_waits; }
+    void scan_disc();
+    void leave_disc() { disc_waits = false; }
+    bool disc_waits{};
     void detach();
     [[nodiscard]] bool attached() const { return cp != nullptr; }
     bool vk_validation{};
@@ -97,6 +105,10 @@ private:
         std::condition_variable wake;
         bool quit{};
         void start(XBOX360::XENOS::core &cp, xenos_renderer &renderer);
+        // The game's disc read through for its programs, on a thread of its own (look_at_disc).
+        std::thread disc_thread;
+        void read_disc(XBOX360::XENOS::core &cp, xenos_host_renderer &host);
+        void look_at_disc(XBOX360::XENOS::core &cp, xenos_host_renderer &host);
         void stop();
         ~program_watch() { stop(); }
     } program_watcher;
@@ -175,6 +187,8 @@ private:
     // A job of the renderer's own on the worker, numbered with the hand-overs, waited for: false with
     // `error` where it failed.
     bool run_waited(std::function<bool(xenos_renderer &, std::string &)> job, std::string &error);
+    // A job of no hand-over, not waited for (the disc's programs): numbered and given a result as every job of the worker's is.
+    void run_aside(std::function<void(xenos_renderer &)> job);
     void host(int (*fn)(void *), void *context);
 
     XBOX360::XENOS::core *cp{};

@@ -51,6 +51,10 @@ struct shader_scan {
     void look_again(const u8 *ram, u64 ram_bytes, std::vector<found_program> &out);
     // All of a file's image.
     void look_through(std::span<const u8> image, std::vector<found_program> &out) { look_at(image.data(), image.size(), 0, image.size() & ~size_t{3}, out); }
+    // A part of a disc's image, where a container's code stands right behind it. `again`: the hash of each met once more.
+    void look_on_disc(std::span<const u8> image, u64 from, u64 end, std::vector<found_program> &out, std::vector<u64> &again);
+    // Another image from here on (one inflated from the disc's): what was read where was the last one's.
+    void forget_places() { read_at.clear(); }
     // Pages it looks at, and programs found by it since the shader_scan was made.
     u32 warm_pages{};
     u64 found_again{};
@@ -64,6 +68,7 @@ private:
     std::vector<bool> warm; // by page: a container met there
     // What stood where a program known by now was read: its header, its code's place and ends. Unchanged, it is not read again.
     std::unordered_map<u32, u64> read_at;
+    std::vector<u64> *met_again{}; // look_on_disc's
     void look_at(const u8 *ram, u64 ram_bytes, u64 from, u64 end, std::vector<found_program> &out);
     void look(const u8 *ram, u64 ram_bytes, u64 magic_at, std::vector<found_program> &out);
     void look_object(const u8 *ram, u64 ram_bytes, u64 flush_at, std::vector<found_program> &out);

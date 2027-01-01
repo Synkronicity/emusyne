@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <deque>
 #include <functional>
+#include <span>
 
 #include <memory>
 #include <mutex>
@@ -87,12 +88,20 @@ struct core {
     std::string shader_pack_folder;
     // The console's own shader programs, read out of its flash (core::own_programs): the host renderer builds them as it attaches.
     std::function<std::vector<found_program>()> own_programs;
+    // Those in the executables of its flash, and an executable's image as the console loads it (core::flash_programs,
+    // core::executable_image): the host renderer's look at the game's disc asks for them, before the machine starts, and again for
+    // those that only the running hypervisor's keys open (`hypervisor`: RAM's first 256 KB then; `again`: such a file).
+    std::function<std::vector<found_program>()> flash_programs;
+    std::function<std::vector<u8>(std::span<const u8> xex, std::span<const u8> hypervisor, bool &again)> executable_image;
     // Draws whose pipelines are not built yet are left out until they are, nothing waiting ("xbox360_unready_draws").
     std::atomic<bool> leave_out_unready{false};
     // Bytes the machine's drives have put into RAM since power-on: a game that loads (the host renderer's look for programs,
     // xenos_shader_scan.h). ram_moves: held while RAM is made anew, and by a host thread that reads it on its own account.
     std::atomic<u64> drives_read{0};
     std::mutex ram_moves;
+    // The disc's image, mapped, while it is in the drive; disc_moves the same for it.
+    std::span<const u8> disc_image;
+    std::mutex disc_moves;
     // Stops those threads: the machine calls it before it goes (core::~core), as an app quitting lets its machine go before the host
     // renderer, whose look for programs then read RAM that was gone (a crash at the exit, 2026-12-30).
     std::function<void()> stop_readers;

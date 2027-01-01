@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "component/cpu/ppc/ppc.h"
+#include "helpers/aes128.h"
 #include "helpers/sha1.h"
 #include "system/xbox360/xbox360_patches.h"
 
@@ -188,8 +189,27 @@ void hypervisor(const char *path) {
 
 } // namespace
 
+// AES-128's inverse cipher, with which executables are read (xbox360_firmware.cpp): FIPS 197's example (C.1), and two blocks
+// chained (SP 800-38A F.2.2's first two).
+void aes_vectors() {
+    const auto bytes = [](const char *hex) {
+        std::vector<u8> out;
+        for (; hex[0] && hex[1]; hex += 2) out.push_back(static_cast<u8>(std::strtoul(std::string(hex, 2).c_str(), nullptr, 16)));
+        return out;
+    };
+    const std::vector<u8> key = bytes("000102030405060708090a0b0c0d0e0f"), plain = bytes("00112233445566778899aabbccddeeff");
+    std::vector<u8> block = bytes("69c4e0d86a7b0430d8cdb78070b4c55a");
+    aes128::decryptor(key.data()).block(block.data(), block.data());
+    check(block == plain, "AES-128 inverse cipher (FIPS 197 C.1)");
+    const std::vector<u8> chain_key = bytes("2b7e151628aed2a6abf7158809cf4f3c"), iv = bytes("000102030405060708090a0b0c0d0e0f");
+    std::vector<u8> chained = bytes("7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b2");
+    aes128::decryptor(chain_key.data()).chained(chained, iv.data());
+    check(chained == bytes("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51"), "AES-128 chained blocks (SP 800-38A F.2.2)");
+}
+
 int main(int argc, char **argv) {
     sha1_vectors();
+    aes_vectors();
     std::vector<std::string> images(argv + 1, argv + argc);
     if (images.empty())
         if (const char *list = std::getenv("X360_HV_IMAGES")) {

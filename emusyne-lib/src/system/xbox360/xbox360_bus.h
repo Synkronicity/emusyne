@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <memory>
 #include <span>
+#include <unordered_set>
 #include <string_view>
 #include <vector>
 #include <unordered_map>
@@ -1269,6 +1270,14 @@ struct core final : jsm_system {
     bool load_firmware(std::span<const u8> nand_file, std::span<const u8> fuse_file, std::span<const u8> key);
     bool boot_stand_in();
     std::vector<XENOS::found_program> own_programs() const;
+    // The programs in the flash's executables, and an executable's image as the console loads it (xbox360_firmware.cpp). The key that
+    // opens executables (each, if more than one), once found in the console's kernel: in memory alone.
+    std::vector<XENOS::found_program> flash_programs() const;
+    std::vector<u8> executable_image(std::span<const u8> xex, std::span<const u8> hypervisor, bool &again) const;
+    mutable std::mutex executables_lock;
+    mutable std::vector<std::array<u8, 16>> executables_keys;
+    mutable std::unordered_set<u64> executables_tried; // files the flash's kernel was looked through for
+    mutable u32 executables_key_misses{};
     void build_rom();
 
     // Everything that changes translation without an explicit invalidate: IR, DR, HRMOR's used bits

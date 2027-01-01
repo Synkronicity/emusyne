@@ -484,6 +484,11 @@ std::vector<xbox360_title_updates_page::game_row> xbox360_title_updates_page::ga
     }
     if (!any) add(game_row::note, "None added for this game yet.");
     add(game_row::add, "Add a title update or DLC file…");
+    // The disc's shaders (xbox360_disc_scan_ask.cpp): the first launch's question, answered here again.
+    add(game_row::heading, "SHADERS");
+    const bool scans = app.x360_disc_scan_answer(title) == imgui_emusyne_app::x360_disc_scan_answers::yes;
+    add(game_row::scan, "Scan the disc for shaders", scans ? "On" : "Off", scans);
+    add(game_row::note, "Once, when the game next starts: many extra minutes, but it may reduce shader stutter.");
     return rows;
 }
 
@@ -504,6 +509,7 @@ void xbox360_title_updates_page::choose_row(imgui_emusyne_app &app, const game_r
         find_offers(app);
         return;
     case game_row::stop: cancel.store(true); return;
+    case game_row::scan: app.set_x360_disc_scan_answer(disc_title.title_id, !row.on); return;
     case game_row::offer: download(app, row.unity, true); return;
     case game_row::download:
         if (const gc::library_item *item = find_item(library, row.path)) {
@@ -576,6 +582,12 @@ void imgui_emusyne_app::render_xbox360_title_updates_window() {
                     hex8(page.disc_title.media_id).c_str(), version_text(page.disc_title.version).c_str());
     else if (!page.disc_error.empty())
         ImGui::TextColored(warning, "The disc's title could not be read: %s.", page.disc_error.c_str());
+    if (page.disc_known) {
+        // (The first launch's question, answered here again: xbox360_disc_scan_ask.cpp.)
+        bool scans = x360_disc_scan_answer(page.disc_title.title_id) == x360_disc_scan_answers::yes;
+        if (ImGui::Checkbox("Scan this disc for shaders when the game next starts", &scans)) set_x360_disc_scan_answer(page.disc_title.title_id, scans);
+        ImGui::TextDisabled("Once: it takes many extra minutes, but may reduce shader stutter.");
+    }
     if (!page.blocked.empty()) ImGui::TextColored(warning, "%s", page.blocked.c_str());
     if (!page.message.empty()) {
         if (page.failed) ImGui::TextColored(warning, "%s", page.message.c_str());
