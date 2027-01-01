@@ -569,13 +569,15 @@ void clock_priority() {
     const char *const asked = test_env("XBOX360_CLOCK_RT"), *const gpu = test_env("XBOX360_GPU_THREAD");
     if ((asked && asked[0] == '0') || (gpu && gpu[0] == '0')) return;
 #if defined(EMUSYNE_HAS_KVM)
-    // Real time where the system lets this process have it (RLIMIT_RTPRIO).
-    const sched_param first{.sched_priority = 1};
-    if (pthread_setschedparam(pthread_self(), SCHED_RR, &first) == 0) return;
-    // Where it does not (a Steam Deck's limit is 0): the shortest slice asked of the fair scheduler (EEVDF's request, Linux
-    // 6.12 on; an error before, ignored), which gives a thread that has slept the earliest deadline among those that run and
-    // lets it take a core from one of them as it wakes. Without it, in a game that keeps every core busy (Red Dead
-    // Redemption) one wake in a hundred came 1 to 3 ms late, and the vertical blanks with them.
+    // Not real time on Linux, even where the system lets this process have it (RLIMIT_RTPRIO, or RealtimeKit): the thread
+    // waits inside its step for what threads of ordinary priority hold, and a real-time thread keeps the core the holder
+    // needs while every other core is busy. A Steam Deck, Red Dead Redemption, the thread made SCHED_RR through RealtimeKit:
+    // 12 to 17 vertical blanks a run over 1 ms late and 7 to 14 over 5 ms, the latest 61 to 119 ms (it woke on time, had the
+    // machine's lock at once and stood 40 to 60 ms in its step); in the fair class 1 to 4 over 1 ms, none over 5 ms.
+    // The shortest slice asked of the fair scheduler instead (EEVDF's request, Linux 6.12 on; an error before, ignored),
+    // which gives a thread that has slept the earliest deadline among those that run and lets it take a core from one of
+    // them as it wakes. Without it, in a game that keeps every core busy (Red Dead Redemption) one wake in a hundred came
+    // 1 to 3 ms late, and the vertical blanks with them. (A nice value of -8 on top of it changes nothing there.)
     struct {
         uint32_t size, policy;
         uint64_t flags;
