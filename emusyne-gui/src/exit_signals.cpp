@@ -17,6 +17,7 @@
 
 namespace exit_signals {
 std::atomic<bool> leaving_in_order{false};
+std::atomic<bool> told_to_end{false};
 
 namespace {
 // Held until the disks are let go too: the last holder closes a disk.
@@ -80,6 +81,7 @@ void watch() {
         char why[64];
         std::snprintf(why, sizeof why, "told to end (signal %d)", number);
         save_disks(why);
+        told_to_end.store(true, std::memory_order_release);
         SDL_Event quit{};
         quit.type = SDL_EVENT_QUIT;
         SDL_PushEvent(&quit);

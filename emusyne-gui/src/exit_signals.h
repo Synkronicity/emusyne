@@ -9,6 +9,8 @@ namespace exit_signals {
 void start();
 // The app leaves in order from here on (its teardown closes the disks); until then an asked-for quit has a time limit.
 extern std::atomic<bool> leaving_in_order;
+// A signal has told the app to end: its quit is not a player's, and no question may hold it back (the time limit runs).
+extern std::atomic<bool> told_to_end;
 // After the machine's teardown: a saving under way holds its disk open past it, and the process must not end under that.
 void wait_for_saving();
 // The disks saved on a thread of its own, waited for that long: the caller may be inside anything.
