@@ -33,6 +33,7 @@
 #include "console_ui.h"
 #include "xbox_content_page.h"
 #include "xbox_saves_page.h"
+#include "xbox360_drive_page.h"
 #include "xbox360_title_updates_page.h"
 #include "xbox_patches.h"
 #include "bug_report.h"
@@ -1120,6 +1121,13 @@ struct imgui_emusyne_app {
     // Before a 360 starts: the disc's game brought in line on its drive from the game content library.
     void sync_xbox360_game_content();
     xbox360_title_updates_page xbox360_updates;
+    // Its hard drive: which one, another chosen or made, arcade games put on it or taken off (the 360's settings in the console
+    // interface; System > Hard Drive).
+    void render_xbox360_drive_window();
+    xbox360_drive_page xbox360_drives;
+    bool show_xbox360_drives{};
+    bool xbox360_drives_was_showing{};
+    int xbox360_drives_take_off{-1};
     bool show_xbox360_updates{};
     bool xbox360_updates_was_showing{};
     int xbox360_updates_power{-1};

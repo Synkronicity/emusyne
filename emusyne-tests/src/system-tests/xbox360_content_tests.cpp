@@ -12,14 +12,19 @@
 #include <vector>
 
 #include "app_settings.h"
+#include "emusyne_build_config.h"
 #include "full_sys.h"
 #include "helpers/fatx/fatx.h"
 #include "helpers/fatx/xbox360_content.h"
 #include "helpers/sha1.h"
 #include "launch_extension.h"
 #include "library_scan.h"
+#include "qcow2_host.h"
 #include "helpers/hardware_catalog.h"
 #include "xbox360_game_content.h"
+#if defined(__linux__)
+#include <sys/stat.h>
+#endif
 
 // The scan's own needs of the GUI: no saved machines here, and a path kept as it is.
 std::string AppSettings::usage_path(const char *path) { return path ? path : ""; }
@@ -258,6 +263,122 @@ void before_a_start(const fs::path &dir) {
     check(!gc::add_to_library((dir / "library").string(), make_package({}), "x", item, error) && error.find("games folder") != std::string::npos, "no title in the library");
 }
 
+// A player's drive: one made here, games put on it piece by piece, a copy called off or without room, one taken off; the volume
+// sound after each, and the image's file no larger for what is not on it.
+void a_players_drive(const fs::path &dir) {
+#if EMUSYNE_HAS_CORE(xbox360)
+    fs::create_directories(dir);
+    const std::string image = (dir / "Xbox360.qcow2").string();
+    constexpr u64 BYTES = 39070080ull * 512;
+    std::string error;
+    check(gc::create_drive(image, BYTES, error), "a 20 GB drive made: " + error);
+    check(gc::drive_image_bytes(image) == BYTES, "its size told from its header");
+    check(!gc::create_drive(image, BYTES, error) && fs::exists(image), "one that is there is not made over");
+    const auto summary = [&] {
+        gc::drive_summary s;
+        std::string why;
+        const auto drive = gc::open_drive_for_titles(image, false, why);
+        check(drive && gc::summarize_drive(*drive, s, why), "the drive read: " + why);
+        if (drive) check(drive->data.check().clean(), "the volume sound");
+        return s;
+    };
+    const u64 empty = summary().free_bytes, empty_file = fs::file_size(image);
+    const fs::path game = dir / "games" / "Large", demo = dir / "games" / "Demo";
+    write(game, make_package({.name = "Large Game", .licenses = {{ANYONE, 1}}, .blocks = 6000})); // 23 MB, in pieces of 1 MB
+    write(demo, make_package({.title = 0x4D530001, .type = CT_demo, .name = "A Demo", .blocks = 20}));
+    struct heard {
+        u64 checked{}, copied{}, calls{};
+    };
+    const auto install = [&](const fs::path &from, u64 stop_at, heard &h) {
+        installed_title out;
+        error.clear();
+        const auto drive = gc::open_drive_for_titles(image, true, error);
+        if (!drive) return install_result::failed;
+        const install_result r = gc::install_title_package(*drive, image, from.string(), [&](install_step step, u64 done, u64 total) {
+            check(done <= total && total == fs::file_size(from), "what is told of a copy");
+            (step == install_step::copying ? h.copied : h.checked) = done;
+            ++h.calls;
+            return !(stop_at && step == install_step::copying && done >= stop_at);
+        }, out, error);
+        std::string why;
+        check(r == install_result::installed || r == install_result::there_already ? gc::close_drive(*drive, why) : gc::close_and_shrink(*drive, why),
+              "the drive closed: " + why);
+        return r;
+    };
+    // Called off in the middle of the copy.
+    heard h;
+    check(install(game, 8u << 20, h) == install_result::called_off && h.copied >= (8u << 20) && h.copied < fs::file_size(game), "a copy called off");
+    gc::drive_summary s = summary();
+    check(s.titles.empty() && s.free_bytes == empty, "nothing of it on the drive");
+    check(fs::file_size(image) < empty_file + (4u << 20), "nor in the image's file: " + std::to_string(fs::file_size(image)));
+    // To its end, and once more.
+    h = {};
+    check(install(game, 0, h) == install_result::installed && h.copied == fs::file_size(game) && h.checked && h.calls > 20, "a game installed: " + error);
+    check(install(demo, 0, h) == install_result::installed, "and a demo: " + error);
+    h = {};
+    check(install(game, 0, h) == install_result::there_already && !h.copied, "one that is there is kept");
+    s = summary();
+    check(s.titles.size() == 2 && s.titles[0].info.display_name == "A Demo" && s.titles[1].info.display_name == "Large Game" && s.bytes == BYTES, "both there, by name");
+    check(s.free_bytes < empty - fs::file_size(game), "and their room taken");
+    {
+        const auto drive = gc::open_drive_for_titles(image, false, error);
+        std::ifstream in(game, std::ios::binary);
+        const std::vector<u8> was((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        std::vector<u8> is;
+        check(drive && drive->data.read(s.titles[1].path, is) && is == was, "its bytes as they were");
+    }
+    // Damaged: said, and nothing left of it.
+    std::vector<u8> broken = make_package({.title = 0x58410009, .blocks = 6000});
+    broken[broken.size() / 2] ^= 1;
+    write(dir / "games" / "Broken", broken);
+    const u64 before = s.free_bytes;
+    check(install(dir / "games" / "Broken", 0, h) == install_result::failed && !error.empty() && summary().free_bytes == before, "a damaged one refused");
+    // Taken off again: the room is there, in the drive and on this computer.
+    // (A hole in the middle of the image's file: its length is as it was, what it takes on the disk is not.)
+    const auto on_disk = [&]() -> u64 {
+#if defined(__linux__)
+        struct stat st{};
+        return stat(image.c_str(), &st) ? 0 : static_cast<u64>(st.st_blocks) * 512;
+#else
+        return 0;
+#endif
+    };
+    const u64 full_file = on_disk();
+    for (const installed_content &c : s.titles) {
+        const auto drive = gc::open_drive_for_titles(image, true, error);
+        check(drive && remove_content(drive->data, c.path, error) && gc::close_and_shrink(*drive, error), "taken off: " + error);
+    }
+    s = summary();
+    check(s.titles.empty() && s.free_bytes + (1u << 20) > empty, "none left, and their room free");
+    check(!full_file || on_disk() + (20u << 20) < full_file, "the image's file takes less again: " + std::to_string(on_disk()) + " of " + std::to_string(full_file));
+    // One made and never started from, as the question at a first start leaves it, and a file that is no drive.
+    const std::string blank = (dir / "blank.qcow2").string(), other = (dir / "other.qcow2").string();
+    check(qcow2_host::create_disk(blank, BYTES, {}, error) && gc::open_drive_for_titles(blank, false, error), "a blank one made ready: " + error);
+    const std::vector<u8> text(4096, 'x');
+    const disk_piece piece{0x2000, text};
+    check(qcow2_host::create_disk(other, BYTES, {&piece, 1}, error) && !gc::open_drive_for_titles(other, false, error) && !error.empty(), "another disk refused");
+    // No room: a volume smaller than the game, and nothing written to it.
+    std::vector<u8> bytes(16u << 20);
+    fatx::memory_io small(bytes);
+    fatx::format_options options;
+    options.kind = fatx::family::xbox360;
+    fatx::volume data;
+    check(fatx::format(small, 0, bytes.size(), options, error) && data.open(small, 0, bytes.size(), fatx::hdd_sector_bytes), "a small volume");
+    const std::vector<u8> was = bytes, large = make_package({.blocks = 6000});
+    installed_title out;
+    bool told = false;
+    check(install_title(data, [&large](u64 at, std::span<u8> to) {
+              if (at > large.size() || to.size() > large.size() - at) return false;
+              std::memcpy(to.data(), large.data() + at, to.size());
+              return true;
+          }, large.size(), "x", {1, 1, 1}, [&](install_step, u64, u64) { return told = true; }, out, error) == install_result::failed &&
+              error.find("free") != std::string::npos && !told && bytes == was,
+          "no room, said before anything is read: " + error);
+#else
+    (void)dir;
+#endif
+}
+
 void in_the_games_list(const fs::path &dir) {
     const fs::path games = dir / "list";
     write(games / "4B4B4B4B4B4B", make_package({.name = "Zebra Arcade", .licenses = {{ANYONE, 1}}}));
@@ -302,6 +423,7 @@ int main(int argc, char **argv) {
     on_a_drive();
     told_by_contents(dir / "told");
     before_a_start(dir / "start");
+    a_players_drive(dir / "player");
     in_the_games_list(dir);
     fs::remove_all(dir, ec);
     if (failures) {

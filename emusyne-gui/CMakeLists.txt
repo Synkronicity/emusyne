@@ -118,6 +118,8 @@ target_sources(
         src/xbox_saves_page.cpp
         src/xbox_content_page.cpp
         src/xbox_content_page.h
+        src/xbox360_drive_page.cpp
+        src/xbox360_drive_page.h
         src/xbox360_title_updates_page.cpp
         src/xbox360_title_updates_page.h
         src/xbox_patches_page.cpp

@@ -463,6 +463,73 @@ bool volume::make_directories(std::string_view path, const times &stamps) {
     return true;
 }
 
+bool volume::release(const std::vector<u32> &list) {
+    for (const u32 c : list) {
+        if (!fat_set(c, 0)) return false;
+        free_hint = std::min(free_hint, c);
+    }
+    if (free_count >= 0) free_count += static_cast<i64>(list.size());
+    return true;
+}
+
+bool volume::write_file_from(std::string_view path, u64 size, const file_source &source, const times &stamps, u8 attributes) {
+    if (!writable()) return fail("the volume is read-only");
+    if (size > 0xFFFFFFFFull) return fail("a FATX file holds less than 4 GB");
+    std::vector<u32> list;
+    if (!allocate(static_cast<u32>((size + cluster_size - 1) / cluster_size), list)) return false;
+    const auto give_up = [&] {
+        const std::string why = last_error;
+        static_cast<void>(release(list) && flush());
+        last_error = why;
+        return false;
+    };
+    // The bytes, in pieces of whole clusters that follow each other on the disk.
+    const size_t most = std::max<size_t>(1, (size_t{1} << 20) / cluster_size);
+    std::vector<u8> piece;
+    u64 done = 0;
+    for (size_t at = 0; at < list.size();) {
+        size_t run = 1;
+        while (run < most && at + run < list.size() && list[at + run] == list[at] + run) ++run;
+        piece.assign(run * cluster_size, 0);
+        const size_t take = static_cast<size_t>(std::min<u64>(size - done, piece.size()));
+        if (!source(done, {piece.data(), take})) {
+            last_error = "its bytes could not be read";
+            return give_up();
+        }
+        if (!io->write(cluster_offset(list[at]), piece)) {
+            last_error = "a file's clusters could not be written";
+            return give_up();
+        }
+        done += take;
+        at += run;
+    }
+    return place_file(path, list.empty() ? 0 : list[0], static_cast<u32>(size), stamps, attributes) || give_up();
+}
+
+// A file's entry, for bytes that are on the disk already, its directories made where they are not there.
+bool volume::place_file(std::string_view path, u32 first, u32 size, const times &stamps, u8 attributes) {
+    const size_t slash = path.find_last_of('/');
+    if (slash != std::string_view::npos && !make_directories(path.substr(0, slash), stamps)) return false;
+    u32 parent = 0;
+    std::string leaf;
+    FOUND existing;
+    bool found = false;
+    if (!resolve_parent(path, parent, leaf) || !find_in(parent, leaf, existing, found)) return false;
+    if (found && existing.e.directory()) return fail(leaf + " is a directory");
+    LOCATION slot = existing.at;
+    if ((!found && !free_slot(parent, slot)) || !flush()) return false;
+    entry e;
+    e.name = found ? existing.e.name : leaf;
+    e.attributes = static_cast<u8>(attributes & ~A_directory);
+    e.first_cluster = first;
+    e.size = size;
+    e.stamps = stamps;
+    if (!write_entry(slot, e)) return false;
+    // (The file is there from here on: what it replaced gives its clusters back, and a failure at that leaves them lost, not it.)
+    if (found) static_cast<void>(free_chain(existing.e.first_cluster) && flush());
+    return true;
+}
+
 bool volume::write_file(std::string_view path, std::span<const u8> in, const times &stamps, u8 attributes) {
     if (!writable()) return fail("the volume is read-only");
     if (in.size() > 0xFFFFFFFFull) return fail("a FATX file holds less than 4 GB");

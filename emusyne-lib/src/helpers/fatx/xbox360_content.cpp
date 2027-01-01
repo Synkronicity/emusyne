@@ -503,6 +503,58 @@ bool install_content(fatx::volume &data, std::span<const u8> bytes, std::string_
     return true;
 }
 
+install_result install_title(fatx::volume &data, const reader &source, u64 size, std::string_view file_name,
+                             const fatx::times &stamps, const install_progress &tell, installed_title &placed, std::string &error) {
+    placed = {};
+    installed_content &out = placed.content;
+    const auto failed = [&](std::string why) {
+        error = std::move(why);
+        return install_result::failed;
+    };
+    if (data.kind() != fatx::family::xbox360) return failed("not a 360 volume");
+    // What is read of the package is what there is to tell of its check; a read called off fails, and is told from one that did.
+    install_step step = install_step::checking;
+    bool off = false, telling = false;
+    u64 done = 0;
+    const reader read = [&](u64 offset, std::span<u8> bytes) {
+        if (!source(offset, bytes)) return false;
+        done += bytes.size();
+        if (telling && tell && !tell(step, std::min(done, size), size)) off = true;
+        return !off;
+    };
+    package p;
+    if (!p.open(read, size, error) || !describe_content(p, size, file_name, out.info, error)) return install_result::failed;
+    if (!out.info.title()) return failed("it is not a game of its own");
+    const std::string name = out.info.file_name = drive_name(out.info.content_id, out.info.title_id, file_name);
+    out.path = content_folder(out.info.title_id, out.info.content_type) + "/" + name;
+    std::vector<installed_content> there;
+    std::vector<std::string> skipped;
+    if (!list_content(data, there, skipped, error)) return install_result::failed;
+    bool held = false;
+    for (const installed_content &c : there) {
+        if (c.info.content_id != out.info.content_id || c.info.content_type != out.info.content_type) continue;
+        if (fatx::same_name(c.path, out.path) && c.info.size == size) held = true;
+        else if (!fatx::same_name(c.path, out.path)) placed.replaced.push_back(c.path);
+    }
+    if (!held) {
+        // Its clusters, and those its folders may want.
+        constexpr u64 FOLDERS = 5;
+        const u64 cluster = data.cluster_bytes(), need = ((size + cluster - 1) / cluster + FOLDERS) * cluster;
+        if (const u64 free = u64{data.free_clusters()} * cluster; free < need)
+            return failed("the hard drive has " + std::to_string(free >> 20) + " MB free, and it needs " + std::to_string((need >> 20) + 1) + " MB");
+        telling = true;
+        done = 0;
+        if (!p.verify(error)) return off ? install_result::called_off : install_result::failed;
+        step = install_step::copying;
+        done = 0;
+        if (!data.write_file_from(out.path, size, read, stamps)) return off ? install_result::called_off : failed(data.error());
+    }
+    for (const std::string &path : placed.replaced)
+        if (!data.remove(path)) return failed(path + ": " + data.error());
+    if (!data.flush()) return failed(data.error());
+    return held ? install_result::there_already : install_result::installed;
+}
+
 bool remove_title_updates(fatx::volume &data, u32 title_id, u32 &removed, std::string &error) {
     removed = 0;
     std::vector<installed_content> there;

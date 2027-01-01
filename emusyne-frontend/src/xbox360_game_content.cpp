@@ -18,10 +18,14 @@
 extern char **environ;
 #endif
 
+#include "emusyne_build_config.h"
 #include "disc_image.h"
 #include "game_content.h"
 #include "qcow2_host.h"
 #include "xbox360_game_content.h"
+#if EMUSYNE_HAS_CORE(xbox360)
+#include "system/xbox360/xbox360_hdd.h"
+#endif
 
 namespace fs = std::filesystem;
 
@@ -326,6 +330,110 @@ bool close_drive(opened_drive &drive, std::string &error) {
     return true;
 }
 
+bool close_and_shrink(opened_drive &drive, std::string &error) {
+    if (drive.io->writable() && ((drive.image && drive.image->writable()) || drive.reader.discard)) {
+        if (!drive.data.flush()) return fail(error, drive.data.error());
+        std::vector<std::pair<u64, u64>> ranges;
+        if (!drive.data.free_ranges(ranges)) return fail(error, drive.data.error());
+        for (const auto &[offset, bytes] : ranges)
+            if (!(drive.image ? drive.image->discard(offset, bytes) : drive.reader.discard(drive.reader.ctx, offset, bytes)))
+                return fail(error, drive.image ? drive.image->error() : std::string("the drive's free space could not be given back"));
+    }
+    return close_drive(drive, error);
+}
+
+bool summarize_drive(opened_drive &drive, drive_summary &out, std::string &error) {
+    out = {};
+    out.bytes = drive.io->size();
+    std::vector<xbox360_content::installed_content> all;
+    std::vector<std::string> skipped;
+    if (!xbox360_content::list_content(drive.data, all, skipped, error)) return false;
+    for (xbox360_content::installed_content &c : all) {
+        if (c.info.title()) out.titles.push_back(std::move(c));
+        else ++out.other_content;
+    }
+    const auto folded = [](std::string name) {
+        for (char &c : name) c = static_cast<char>(std::tolower(static_cast<u8>(c)));
+        return name;
+    };
+    std::sort(out.titles.begin(), out.titles.end(), [&](const auto &a, const auto &b) {
+        return folded(a.info.display_name) < folded(b.info.display_name);
+    });
+    out.free_bytes = u64{drive.data.free_clusters()} * drive.data.cluster_bytes();
+    return true;
+}
+
+u64 drive_image_bytes(const std::string &path) {
+    host_file f;
+    u8 head[32];
+    if (!f.open(path) || !f.reader()(0, head) || std::memcmp(head, "QFI\xfb", 4)) return 0;
+    u64 bytes = 0; // (big-endian, at 24)
+    for (u32 i = 24; i < 32; ++i) bytes = bytes << 8 | head[i];
+    return bytes;
+}
+
+// The empty volumes on a drive that has none yet: what the console's start makes of a blank image (XBOX360::hdd).
+static bool prepare_blank(opened_drive &drive, std::string &error) {
+#if EMUSYNE_HAS_CORE(xbox360)
+    fatx::block_io &io = *drive.io;
+    const XBOX360::hdd::drive_io through{
+        [&io](u64 offset, u8 *out, u64 bytes) { return io.read(offset, {out, static_cast<size_t>(bytes)}); },
+        [&io](u64 offset, const u8 *in, u64 bytes) { return io.write(offset, {in, static_cast<size_t>(bytes)}); }};
+    const u32 wanted = XBOX360::hdd::PREPARED_SECURITY | XBOX360::hdd::PREPARED_COMPAT | XBOX360::hdd::PREPARED_DATA;
+    if ((XBOX360::hdd::prepare_drive(through, io.size(), static_cast<u32>(std::time(nullptr))) & wanted) == wanted) return true;
+    return fail(error, "its empty volumes could not be written");
+#else
+    (void)drive;
+    return fail(error, "this build has no Xbox 360");
+#endif
+}
+
+bool create_drive(const std::string &path, u64 bytes, std::string &error) {
+    if (!qcow2_host::create_disk(path, bytes, {}, error)) return false;
+    const std::unique_ptr<opened_drive> drive = open_image(path, true, error);
+    if (drive && prepare_blank(*drive, error) && (!drive->image || drive->image->flush() || fail(error, drive->image->error())))
+        return true;
+    std::error_code ec; // (made here a moment ago, with nothing on it)
+    fs::remove(path, ec);
+    return false;
+}
+
+std::unique_ptr<opened_drive> open_drive_for_titles(const std::string &path, bool writable, std::string &error, u64 offset, u64 length) {
+    if (std::unique_ptr<opened_drive> drive = open_drive(path, writable, error, offset, length)) return drive;
+    // A drive made and never started from: blank to its security sector.
+    std::unique_ptr<opened_drive> drive = open_image(path, false, error, offset, length);
+    std::vector<u8> sector(0x200);
+    if (!drive || !drive->io->read(0x2000, sector) || std::any_of(sector.begin(), sector.end(), [](u8 b) { return b != 0; })) {
+        if (drive) error = "it is not an Xbox 360 hard drive, or it is damaged";
+        return nullptr;
+    }
+    drive.reset();
+    drive = open_image(path, true, error, offset, length);
+    if (!drive || !prepare_blank(*drive, error)) return nullptr;
+    return with_data(std::move(drive), error);
+}
+
+xbox360_content::install_result install_title_package(opened_drive &drive, const std::string &drive_path, const std::string &package_path,
+                                                      const xbox360_content::install_progress &tell,
+                                                      xbox360_content::installed_title &out, std::string &error) {
+    host_file f;
+    if (!f.open(package_path)) {
+        error = "its file could not be read";
+        return xbox360_content::install_result::failed;
+    }
+    // The image's file grows by what is copied into it, and the computer needs some room besides.
+    if (!drive.raw && !drive_path.empty()) {
+        constexpr u64 MARGIN = u64{64} << 20;
+        std::error_code ec;
+        if (const fs::space_info space = fs::space(fs::path(drive_path).parent_path(), ec); !ec && space.available < f.bytes + MARGIN) {
+            error = "this computer has " + std::to_string(space.available >> 20) + " MB free where the hard drive's file is, and it needs " +
+                    std::to_string((f.bytes + MARGIN) >> 20) + " MB";
+            return xbox360_content::install_result::failed;
+        }
+    }
+    return xbox360_content::install_title(drive.data, f.reader(), f.bytes, fs::path(package_path).filename().string(), now_stamps(), tell, out, error);
+}
+
 bool read_title_package(const std::string &path, title_package &out) {
     std::error_code ec;
     const u64 size = fs::file_size(path, ec);
@@ -563,44 +671,17 @@ bool sync_title(fatx::volume &data, const std::string &root, const std::vector<l
     return true;
 }
 
-// A title's package on the drive, under the name it is started by (xbox360_content::drive_name), once: one there with the same
-// content ID is kept, and another copy of it under another name taken off.
-static bool put_title(fatx::volume &data, const std::string &path, const fatx::times &stamps, std::vector<std::string> &done,
-                      std::string &error) {
-    host_file f;
-    xbox360_content::package p;
-    xbox360_content::content_info wanted;
-    const std::string file = fs::path(path).filename().string();
-    if (!f.open(path) || !p.open(f.reader(), f.bytes, error) || !xbox360_content::describe_content(p, f.bytes, file, wanted, error)) {
-        if (error.empty()) error = "it could not be read";
-        error = path + ": " + error;
-        return false;
+// A title's package on the drive, under the name it is started by (xbox360_content::drive_name), once.
+static bool put_title(opened_drive &drive, const std::string &path, std::vector<std::string> &done, std::string &error) {
+    xbox360_content::installed_title placed;
+    const xbox360_content::install_result result = install_title_package(drive, {}, path, {}, placed, error);
+    if (result == xbox360_content::install_result::installed || result == xbox360_content::install_result::there_already) {
+        for (const std::string &gone : placed.replaced) done.push_back("off the drive: " + gone);
+        if (result == xbox360_content::install_result::installed) done.push_back("on the drive: " + placed.content.path);
+        return true;
     }
-    const std::string place = xbox360_content::content_folder(wanted.title_id, wanted.content_type) + "/" +
-                              xbox360_content::drive_name(wanted.content_id, wanted.title_id, file);
-    std::vector<xbox360_content::installed_content> there;
-    std::vector<std::string> skipped;
-    if (!xbox360_content::list_content(data, there, skipped, error)) return false;
-    bool held = false;
-    for (const xbox360_content::installed_content &c : there) {
-        if (c.info.content_id != wanted.content_id || c.info.content_type != wanted.content_type) continue;
-        if (fatx::same_name(c.path, place) && c.info.size == wanted.size) {
-            held = true;
-            continue;
-        }
-        if (!xbox360_content::remove_content(data, c.path, error)) return false;
-        done.push_back("off the drive: " + c.path);
-    }
-    if (held) return true;
-    std::vector<u8> bytes;
-    xbox360_content::content_info checked;
-    xbox360_content::installed_content placed;
-    if (!read_package(path, bytes, checked, error) || !xbox360_content::install_content(data, bytes, file, stamps, placed, error)) {
-        error = path + ": " + error;
-        return false;
-    }
-    done.push_back("on the drive: " + placed.path);
-    return true;
+    error = path + ": " + error;
+    return false;
 }
 
 bool sync_for_disc(const std::string &drive_path, const std::string &disc_path, const std::string &root,
@@ -628,7 +709,7 @@ bool sync_for_disc(const drive_opener &open, const std::string &disc_path, const
         return true;
     std::unique_ptr<opened_drive> drive = open(error);
     if (!drive) return false;
-    if (packaged && !put_title(drive->data, disc_path, now_stamps(), done, error)) return false;
+    if (packaged && !put_title(*drive, disc_path, done, error)) return false;
     return sync_title(drive->data, root, items, title.title_id, now_stamps(), done, error) && close_drive(*drive, error);
 }
 

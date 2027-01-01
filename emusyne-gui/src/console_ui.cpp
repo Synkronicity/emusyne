@@ -1706,69 +1706,69 @@ void console_ui::open_x360_content(imgui_emusyne_app &app, const game_entry &gam
     current = screen::x360_content;
 }
 
-void console_ui::render_x360_content(imgui_emusyne_app &app, ImDrawList *dl, float s, const nav_input &nav, float x0,
-                                     float y0, float x1, float y1) {
-    using row_t = xbox360_title_updates_page::game_row;
-    xbox360_title_updates_page &page = app.xbox360_updates;
-    page.collect(app); // a finished listing or download
-    const std::vector<row_t> rows = page.game_rows(app);
+int console_ui::choice_list(ImDrawList *dl, float s, const nav_input &nav, float x0, float y0, float x1, float y1,
+                            const std::vector<list_row> &rows, int &focus, float &scroll, int list_id, const std::string &message,
+                            bool failed) {
     const int count = static_cast<int>(rows.size());
-    const auto focusable = [&](int i) { return i >= 0 && i < count && rows[static_cast<size_t>(i)].can_choose(); };
+    const auto focusable = [&](int i) { return i >= 0 && i < count && rows[static_cast<size_t>(i)].kind == list_row::choice; };
     // The rows change under the focus (a listing comes, a download ends): the nearest one that can be chosen.
-    content_focus = std::clamp(content_focus, 0, std::max(0, count - 1));
-    for (int off = 0; off < count && !focusable(content_focus); ++off) {
-        if (focusable(content_focus + off)) content_focus += off;
-        else if (focusable(content_focus - off)) content_focus -= off;
+    focus = std::clamp(focus, 0, std::max(0, count - 1));
+    for (int off = 0; off < count && !focusable(focus); ++off) {
+        if (focusable(focus + off)) focus += off;
+        else if (focusable(focus - off)) focus -= off;
     }
     const auto move = [&](int d) {
-        for (int i = content_focus + d; i >= 0 && i < count; i += d)
-            if (focusable(i)) { content_focus = i; return; }
+        for (int i = focus + d; i >= 0 && i < count; i += d)
+            if (focusable(i)) { focus = i; return; }
     };
     if (nav.up) move(-1);
     if (nav.down) move(1);
 
-    const float message_h = page.message.empty() ? 0.0f : 30 * s + text_size(19 * s, page.message.c_str(), x1 - x0 - 48 * s).y;
+    const float wrap = x1 - x0 - 48 * s;
+    const float message_h = message.empty() ? 0.0f : 30 * s + text_size(19 * s, message.c_str(), wrap).y;
     const float list_y1 = y1 - message_h, view = list_y1 - y0;
-    const float row_h = 56 * s, heading_h = 48 * s, note_h = 40 * s;
+    const float row_h = 56 * s, heading_h = 48 * s;
     std::vector<float> tops(rows.size());
     float y = 0;
     for (size_t i = 0; i < rows.size(); ++i) {
         tops[i] = y;
-        y += rows[i].kind == row_t::heading ? heading_h : rows[i].kind == row_t::note ? note_h : row_h;
+        y += rows[i].kind == list_row::heading ? heading_h
+             : rows[i].kind == list_row::note  ? std::max(40 * s, text_size(19 * s, rows[i].label.c_str(), wrap).y + 18 * s)
+                                               : row_h;
     }
-    float follow = content_scroll;
-    if (focusable(content_focus)) {
-        const float top = tops[static_cast<size_t>(content_focus)], bottom = top + row_h;
+    float follow = scroll;
+    if (focusable(focus)) {
+        const float top = tops[static_cast<size_t>(focus)], bottom = top + row_h;
         if (top - heading_h < follow) follow = std::max(0.0f, top - heading_h);
         if (bottom > follow + view) follow = bottom - view;
     }
     const ImVec4 accent = family_color("xbox360");
-    constexpr int list_id = 32;
-    scroll_bar(dl, s, list_id, x1 - 9 * s, y0, list_y1, y, content_scroll, scaled(accent, 1.0f));
-    scroll_view(list_id, wheel, content_scroll, follow, y - view, row_h);
+    scroll_bar(dl, s, list_id, x1 - 9 * s, y0, list_y1, y, scroll, scaled(accent, 1.0f));
+    scroll_view(list_id, wheel, scroll, follow, y - view, row_h);
 
     const ImVec2 mouse = ImGui::GetIO().MousePos;
     const bool click = left_click();
-    bool chosen = nav.accept && focusable(content_focus);
+    bool chosen = nav.accept && focusable(focus);
     dl->PushClipRect({x0, y0}, {x1, list_y1}, true);
     for (int i = 0; i < count; ++i) {
-        const row_t &row = rows[static_cast<size_t>(i)];
-        const float top = y0 + tops[static_cast<size_t>(i)] - content_scroll;
-        if (top > list_y1 || top + row_h < y0) continue;
-        if (row.kind == row_t::heading) {
+        const list_row &row = rows[static_cast<size_t>(i)];
+        const float top = y0 + tops[static_cast<size_t>(i)] - scroll;
+        const float bottom = y0 + (i + 1 < count ? tops[static_cast<size_t>(i) + 1] : y) - scroll;
+        if (top > list_y1 || bottom < y0) continue;
+        if (row.kind == list_row::heading) {
             text(dl, 16 * s, {x0 + 24 * s, top + 22 * s}, scaled(accent, 1.0f), row.label.c_str());
             continue;
         }
-        if (row.kind == row_t::note) {
-            text_fit(dl, 19 * s, {x0 + 24 * s, top + 8 * s}, COL_DIM, row.label, x1 - x0 - 48 * s);
+        if (row.kind == list_row::note) {
+            text(dl, 19 * s, {x0 + 24 * s, top + 8 * s}, COL_DIM, row.label.c_str(), wrap);
             continue;
         }
         const ImVec2 a{x0 + 12 * s, top + 2 * s}, b{x1 - 12 * s, top + row_h - 4 * s};
         const bool over = mouse_here && mouse.x >= a.x && mouse.x < b.x && mouse.y >= a.y && mouse.y < b.y &&
                           mouse.y >= y0 && mouse.y < list_y1;
-        if (over && (mouse_moved || wheel_view)) content_focus = i;
-        if (over && click) content_focus = i, chosen = true;
-        const bool focused = i == content_focus;
+        if (over && (mouse_moved || wheel_view)) focus = i;
+        if (over && click) focus = i, chosen = true;
+        const bool focused = i == focus;
         dl->AddRectFilled(a, b, focused ? COL_PANEL_FOCUS : COL_PANEL, 8 * s);
         if (focused) dl->AddRectFilled(a, {a.x + 5 * s, b.y}, scaled(accent, 1.0f), 8 * s, ImDrawFlags_RoundCornersLeft);
         const float text_y = top + (row_h - 2 * s - 22 * s) * 0.5f, value_room = (b.x - a.x) * 0.36f;
@@ -1779,14 +1779,129 @@ void console_ui::render_x360_content(imgui_emusyne_app &app, ImDrawList *dl, flo
         }
     }
     dl->PopClipRect();
-    if (!page.message.empty())
-        text(dl, 19 * s, {x0 + 24 * s, list_y1 + 14 * s}, page.failed ? rgba(255, 140, 90) : rgba(140, 220, 140),
-             page.message.c_str(), x1 - x0 - 48 * s);
-    const bool is_switch = focusable(content_focus) && (rows[static_cast<size_t>(content_focus)].kind == row_t::download ||
-                                                        rows[static_cast<size_t>(content_focus)].kind == row_t::scan);
-    const bool is_on = is_switch && rows[static_cast<size_t>(content_focus)].on;
-    draw_footer(dl, s, {{"B", "Back"}, {"A", !is_switch ? "Choose" : is_on ? "Turn off" : "Turn on"}});
-    if (chosen && focusable(content_focus)) page.choose_row(app, rows[static_cast<size_t>(content_focus)]);
+    if (!message.empty())
+        text(dl, 19 * s, {x0 + 24 * s, list_y1 + 14 * s}, failed ? rgba(255, 140, 90) : rgba(140, 220, 140), message.c_str(), wrap);
+    return chosen && focusable(focus) ? focus : -1;
+}
+
+void console_ui::render_x360_content(imgui_emusyne_app &app, ImDrawList *dl, float s, const nav_input &nav, float x0,
+                                     float y0, float x1, float y1) {
+    using row_t = xbox360_title_updates_page::game_row;
+    xbox360_title_updates_page &page = app.xbox360_updates;
+    page.collect(app); // a finished listing or download
+    const std::vector<row_t> rows = page.game_rows(app);
+    std::vector<list_row> shown;
+    for (const row_t &row : rows)
+        shown.push_back({row.kind == row_t::heading ? list_row::heading : row.kind == row_t::note ? list_row::note : list_row::choice,
+                         row.label, row.value, row.on});
+    const int chosen = choice_list(dl, s, nav, x0, y0, x1, y1, shown, content_focus, content_scroll, 32, page.message, page.failed);
+    const row_t *const at = content_focus >= 0 && content_focus < static_cast<int>(rows.size()) ? &rows[static_cast<size_t>(content_focus)] : nullptr;
+    const bool is_switch = at && (at->kind == row_t::download || at->kind == row_t::scan);
+    draw_footer(dl, s, {{"B", "Back"}, {"A", !is_switch ? "Choose" : at->on ? "Turn off" : "Turn on"}});
+    if (chosen >= 0) page.choose_row(app, rows[static_cast<size_t>(chosen)]);
+}
+
+// ── The Xbox 360's hard drive and the games on it ────────────────────────────────
+
+void console_ui::open_x360_drive(imgui_emusyne_app &app) {
+    app.xbox360_drives.open(app, family ? games_folders(app, *family) : std::vector<std::string>());
+    current = screen::x360_drive;
+    drive_focus = 0;
+    drive_scroll = 0;
+    drive_take_off = -1;
+    drive_stop_asked = false;
+}
+
+void console_ui::render_x360_drive(imgui_emusyne_app &app, ImDrawList *dl, float s, nav_input nav, float x0, float y0, float x1, float y1) {
+    using page_t = xbox360_drive_page;
+    page_t &page = app.xbox360_drives;
+    const page_t::view_t before = page.view;
+    page.collect(app);
+    const std::string drive_name = page.drive.empty() ? std::string() : std::filesystem::path(page.drive).filename().string();
+    draw_header(dl, s, page.view == page_t::view_t::drives ? "Choose a hard drive" : page.view == page_t::view_t::packages ? "Install games" : "Hard drive",
+                page.view == page_t::view_t::packages ? drive_name.c_str() : "Xbox 360", -1);
+
+    if (page.busy()) {
+        // What it is at, and how far; the work itself is the page's thread's.
+        const bool can_stop = page.job.load() == page_t::job_t::installing && !page.cancel.load();
+        if (drive_stop_asked && can_stop) {
+            const int answer = question_panel(nav, "Stop installing?", "The games that are on the hard drive already stay there.", "Stop", "Keep going");
+            if (answer == 0) page.cancel.store(true);
+            if (answer >= 0) drive_stop_asked = false;
+            nav = {};
+        } else drive_stop_asked = false;
+        if (nav.back && can_stop) drive_stop_asked = true;
+        if (nav.back && page.job.load() == page_t::job_t::looking) page.cancel.store(true);
+        std::string what, detail;
+        float part = -1;
+        page.progress(what, detail, part);
+        if (page.cancel.load()) what = "Stopping…", detail.clear();
+        const float w = std::min(820 * s, x1 - x0 - 48 * s), x = x0 + (x1 - x0 - w) * 0.5f, y = y0 + (y1 - y0) * 0.5f - 60 * s;
+        text_fit(dl, 26 * s, {x, y}, COL_TEXT, what, w);
+        const ImVec2 a{x, y + 48 * s}, b{x + w, y + 64 * s};
+        const ImU32 accent = scaled(family_color("xbox360"), 1.0f);
+        if (page.changing()) {
+            dl->AddRectFilled(a, b, COL_PANEL_FOCUS, 8 * s);
+            if (part > 0) dl->AddRectFilled(a, {a.x + std::max(16 * s, w * std::min(part, 1.0f)), b.y}, accent, 8 * s);
+        }
+        text(dl, 19 * s, {x, y + 80 * s}, COL_DIM, detail.c_str());
+        if (can_stop) draw_footer(dl, s, {{"B", "Stop"}});
+        else draw_footer(dl, s, {});
+        return;
+    }
+    if (drive_take_off >= 0 && static_cast<size_t>(drive_take_off) < page.summary.titles.size()) {
+        const std::string &name = page.summary.titles[static_cast<size_t>(drive_take_off)].info.display_name;
+        const int answer = question_panel(nav, "Take " + name + " off the hard drive?",
+                                          "Its saves stay on the hard drive. You can install it again from its file.", "Take it off", "Keep it");
+        if (answer == 0) page.take_off(app, static_cast<size_t>(drive_take_off));
+        if (answer >= 0) drive_take_off = -1;
+        nav = {};
+    } else drive_take_off = -1;
+    if (nav.back) {
+        if (page.view == page_t::view_t::drive) {
+            current = screen::settings;
+            settings_focus = 0;
+            list_scroll = 0;
+            return;
+        }
+        page.show(app, page_t::view_t::drive);
+    }
+    if (page.view != before) drive_focus = 0, drive_scroll = 0;
+    const std::vector<page_t::row> rows = page.rows();
+    std::vector<list_row> shown;
+    for (const page_t::row &row : rows)
+        shown.push_back({row.kind == page_t::row::heading ? list_row::heading : row.kind == page_t::row::note ? list_row::note : list_row::choice,
+                         row.label, row.value, row.on});
+    const int chosen = choice_list(dl, s, nav, x0, y0, x1, y1, shown, drive_focus, drive_scroll, 33, page.message, page.failed);
+    const page_t::row *const at = drive_focus >= 0 && drive_focus < static_cast<int>(rows.size()) ? &rows[static_cast<size_t>(drive_focus)] : nullptr;
+    const char *const does = !at                                  ? "Choose"
+                             : at->kind == page_t::row::drive     ? "Change"
+                             : at->kind == page_t::row::title     ? "Take off"
+                             : at->kind == page_t::row::use_drive ? "Use"
+                             : at->kind == page_t::row::make_drive ? "Make"
+                             : at->kind == page_t::row::package    ? (at->on ? "Leave out" : "Add")
+                             : at->kind == page_t::row::install_chosen ? "Install"
+                                                                       : "Choose";
+    const bool can_install = page.view == page_t::view_t::packages && page.chosen_count();
+    std::vector<std::pair<const char *, const char *>> hints{{"B", "Back"}};
+    if (can_install) hints.emplace_back("X", "Install");
+    if (!at || !at->settled) hints.emplace_back("A", does);
+    draw_footer(dl, s, hints);
+    if (can_install && nav.alt) {
+        page.install_chosen(app);
+        return;
+    }
+    if (chosen < 0) return;
+    const page_t::row row = rows[static_cast<size_t>(chosen)];
+    if (row.kind == page_t::row::title) {
+        drive_take_off = static_cast<int>(row.index);
+        return;
+    }
+    const size_t had = page.chosen_count();
+    page.choose(app, row);
+    if (page.view != before) drive_focus = 0, drive_scroll = 0;
+    // (The Install row comes and goes above the packages: the focus stays on the one just chosen.)
+    else if (page.view == page_t::view_t::packages && !had != !page.chosen_count()) drive_focus += had ? -1 : 1;
 }
 
 // ── Game saves (the Xbox's) ─────────────────────────────────────────────────────────────────────
@@ -2521,6 +2636,10 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
             for (size_t i = 0; i < folders.size(); ++i)
                 rows.push_back({settings_row::games_folder, folders[i], "", static_cast<int>(i)});
             rows.push_back({settings_row::games_folder_add, folders.empty() ? "Choose a games folder…" : "Add a games folder…"});
+        }
+        if (family && std::string_view(family->id.value) == "xbox360") {
+            rows.push_back({settings_row::heading, "Hard drive"});
+            rows.push_back({settings_row::x360_drive, "Hard drive and its games"});
         }
         add_options(false);
         if (family && std::string_view(family->id.value) == "xbox") {
@@ -3378,6 +3497,14 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
         if (app.fsys) show_toast("The game playing now keeps this until it starts again");
         break;
     }
+    case settings_row::x360_drive:
+        if (step) return;
+        if (settings_live || app.fsys) {
+            show_toast("Quit the game first, then open Hard drive");
+            return;
+        }
+        open_x360_drive(app);
+        break;
     case settings_row::xbox_saves:
         if (step) return;
         // A running Xbox keeps its disk's files in memory: its saves wait until the game is quit.
@@ -3562,6 +3689,10 @@ static std::string setting_value(imgui_emusyne_app &app, const console_ui::setti
     case console_ui::settings_row::hotkey: return hotkey_name(row_binding(app.settings, row.action));
     case console_ui::settings_row::lightgun_border: return lightgun_border_names[app.settings.get_lightgun_border()];
     case console_ui::settings_row::xbox_saves: return app.fsys ? "After the game" : "";
+    case console_ui::settings_row::x360_drive: {
+        const std::string path = xbox360_drive_page::drive_in_use(app);
+        return path.empty() ? std::string("None yet") : std::filesystem::path(path).filename().string();
+    }
     case console_ui::settings_row::xbox_disk: {
         const std::string disk = app.xbox_default_disk();
         return disk == imgui_emusyne_app::own_xbox_machine_path(app.settings) ? "Emusyne's own"
@@ -3916,6 +4047,10 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
                 case bios_status::unchecked: break;
                 }
             }
+        } else if (row.kind == settings_row::x360_drive) {
+            help = app.fsys ? "Quit the game first: a running Xbox 360 has its hard drive to itself."
+                            : "Choose the hard drive your Xbox 360 games play on, or make a new one. Install arcade games and demos on it, "
+                              "and take them off.";
         } else if (row.kind == settings_row::xbox_saves) {
             help = app.fsys ? "A running Xbox keeps its hard disk's files in memory: quit the game, then open Game "
                               "saves here."
@@ -5289,6 +5424,10 @@ void console_ui::render(imgui_emusyne_app &app) {
         draw_header(dl, s, "Updates and DLC", content_game.c_str(), -1);
         render_x360_content(app, dl, s, nav, vp->Pos.x + 16 * s, vp->Pos.y + 100 * s, vp->Pos.x + vp->Size.x - 16 * s,
                             vp->Pos.y + vp->Size.y - 64 * s);
+        break;
+    case screen::x360_drive:
+        render_x360_drive(app, dl, s, nav, vp->Pos.x + 16 * s, vp->Pos.y + 100 * s, vp->Pos.x + vp->Size.x - 16 * s,
+                          vp->Pos.y + vp->Size.y - 64 * s);
         break;
     case screen::mapping_all: case screen::mapping_type: {
         if (nav.back) { current = screen::controllers; settings_focus = 0; list_scroll = 0; break; }

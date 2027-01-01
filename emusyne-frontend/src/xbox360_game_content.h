@@ -55,6 +55,34 @@ struct opened_drive {
                                                      std::string &error);
 // Its writes on the disk.
 [[nodiscard]] bool close_drive(opened_drive &drive, std::string &error);
+// The same, the free clusters' space given back to the computer first (a QCOW2's file holds what was ever written to it): after
+// something was taken off the drive, or a copy to it was called off.
+[[nodiscard]] bool close_and_shrink(opened_drive &drive, std::string &error);
+
+// A hard drive as a player sees it: its size, what is free on it, and the titles installed on it (arcade titles, demos).
+struct drive_summary {
+    u64 bytes{};      // the drive's
+    u64 free_bytes{}; // of the partition games go on
+    std::vector<xbox360_content::installed_content> titles; // by name
+    u32 other_content{}; // title updates and downloads, for the Updates and DLC page
+};
+[[nodiscard]] bool summarize_drive(opened_drive &drive, drive_summary &out, std::string &error);
+// The size a QCOW2 image's drive has, from its header alone; 0 for a file that is none.
+[[nodiscard]] u64 drive_image_bytes(const std::string &path);
+// A new drive of `bytes`: a sparse QCOW2 with the empty volumes the console expects on it, so that games can go on it before
+// the console has ever started from it.
+[[nodiscard]] bool create_drive(const std::string &path, u64 bytes, std::string &error);
+
+// open_drive, for a player's choice of drive: one that was made and never started from gets its empty volumes first.
+[[nodiscard]] std::unique_ptr<opened_drive> open_drive_for_titles(const std::string &path, bool writable, std::string &error,
+                                                                u64 offset = 0, u64 length = 0);
+
+// A title's package put on a drive (xbox360_content::install_title) from its file, the room for it on this computer looked at
+// first where the drive is a file that grows (`drive_path`).
+[[nodiscard]] xbox360_content::install_result install_title_package(opened_drive &drive, const std::string &drive_path,
+                                                                    const std::string &package_path,
+                                                                    const xbox360_content::install_progress &tell,
+                                                                    xbox360_content::installed_title &out, std::string &error);
 
 // A title of its own in a package file (an Xbox Live Arcade title, a demo), from the package's header. Told by the file's
 // size first (a package is whole 4 KiB blocks), then its first bytes, so that a scan of a large folder opens few files.
