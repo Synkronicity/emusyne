@@ -1502,6 +1502,7 @@ static bool job_watched(u64 ea) {
 
 block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
     const compile_timer timed{compile_ns};
+    const compile_timer first_run_timed{build_ns};
     const u8 *ram = m.ram(m.opaque);
     if (!ram) return nullptr;
     note_built(physical >> 12);
@@ -2633,6 +2634,7 @@ block *engine::build_native(core &c, u64 ea, u32 physical, bool sf) {
     const u8 *ram = m.ram(m.opaque);
     if (!ram) return nullptr;
     const compile_timer timed{compile_ns};
+    const compile_timer first_run_timed{build_ns};
     note_built(physical >> 12);
     first_trace.segments.resize(1);
     jit::trace_segment &g = first_trace.segments[0];
@@ -4641,6 +4643,9 @@ void engine::print_stats() const {
                      static_cast<unsigned long long>((pages[i].first & ~(3ull << 62)) | (((pages[i].first >> 62) & 1) << 63)),
                      static_cast<unsigned long long>(pages[i].second));
     if (!jit) return;
+    std::fprintf(stderr, "[ppc-jit] blocks built at their first run on the thread that runs them: %llu in %.1f ms (%.1f us each); every compile %.1f ms\n",
+                 static_cast<unsigned long long>(stats.blocks_built), static_cast<double>(build_ns.load()) / 1e6,
+                 stats.blocks_built ? static_cast<double>(build_ns.load()) / 1e3 / static_cast<double>(stats.blocks_built) : 0.0, static_cast<double>(compile_ns.load()) / 1e6);
     std::fprintf(stderr, "[ppc-jit] native blocks %llu (instructions %llu), refused %llu; queued %llu, stale %llu, "
                          "published at hot exits %llu; faults: maps %llu, left %llu, taken at the site %llu; side tails found %llu, compiled %llu\n",
                  static_cast<unsigned long long>(s.native_blocks), static_cast<unsigned long long>(s.native_instructions_compiled),
