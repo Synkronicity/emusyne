@@ -48,6 +48,25 @@ u32 type0(u32 reg, u32 count) { return ((count - 1) << 16) | reg; }
 u32 type3(u32 op, u32 count) { return 0xc0000000u | ((count - 1) << 16) | (op << 8); }
 
 // The pictures of surfaces resolved in EDRAM strips, each strip to its own first tile's address.
+// Polygons drawn as their edges, by PA_SU_SC_MODE_CNTL (render_command::as_edges).
+void polygon_mode_tests() {
+    namespace X = XBOX360::XENOS;
+    const auto edges = [](u32 mode, u32 prim) {
+        X::render_command c;
+        c.reg_of(X::CTX::PA_SU_SC_MODE_CNTL) = mode;
+        c.initiator = prim;
+        return c.as_edges();
+    };
+    constexpr u32 LINES = 1, TRIANGLES = 2, DUAL = 1 << 3;
+    const auto faces = [](u32 front, u32 back) { return front << 5 | back << 8; };
+    check(edges(0x0001012e, 4) && edges(0x0001012e, 6) && edges(0x0001012e, 13), "Far Cry Instincts Predator's lines");
+    check(!edges(0x0001012e, 8) && !edges(0x0001012e, 1) && !edges(0x0001012e, 2), "not a rectangle list, points or lines");
+    check(!edges(faces(LINES, LINES), 4), "only with the mode on");
+    check(!edges(DUAL | faces(TRIANGLES, TRIANGLES), 4) && edges(DUAL | faces(0, 0), 4), "filled, and points as the edges");
+    check(edges(DUAL | 2 | faces(LINES, TRIANGLES), 4) && !edges(DUAL | 2 | faces(TRIANGLES, LINES), 4), "the back faces culled: the front's kind");
+    check(edges(DUAL | 1 | faces(TRIANGLES, LINES), 4) && !edges(DUAL | 1 | faces(LINES, TRIANGLES), 4), "the front faces culled: the back's kind");
+}
+
 void strip_tests() {
     using namespace XBOX360::XENOS;
     constexpr u32 AT = 0x13884000, BAND = 11 * 40 * 4096; // 352 rows of a surface 1280 wide
@@ -173,6 +192,7 @@ template struct pending_of<&XBOX360::XENOS::core::pending>;
 } // namespace
 
 int main() {
+    polygon_mode_tests();
     strip_tests();
     XBOX360::XENOS::core cp;
     cp.reset();
