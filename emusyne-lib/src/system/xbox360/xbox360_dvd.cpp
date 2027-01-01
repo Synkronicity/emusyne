@@ -81,13 +81,7 @@ bool core::insert_disc(read_file_buf &file, const disc_layout *files) {
         },
         bytes, title, title_error);
     disc_title_id = titled ? title.title_id : 0;
-    const title_quirks quirks = quirks_of(disc_title_id);
-    title_drive_timing = quirks.drive_timing;
-    title_disk_us = quirks.disk_us;
-    // XBOX360_TITLE_FIXES=0 (a test's): the game's code as its disc has it.
-    title_fixes = test_env("XBOX360_TITLE_FIXES") && test_env("XBOX360_TITLE_FIXES")[0] == '0' ? std::span<const title_fix>{} : quirks.fixes;
-    title_fixes_made.store(0, std::memory_order_relaxed);
-    title_fixes_from = frames;
+    take_title_quirks();
     std::fprintf(stderr, "[xbox360] disc: %s (game partition at byte %llx, %llu sectors)%s%s%s\n", file.name,
                  static_cast<unsigned long long>(file.file_offset), static_cast<unsigned long long>(size / 2048),
                  titled ? (", title " + hex_title(disc_title_id)).c_str() : "", title_drive_timing == 2 ? ", drive timing realistic" : "",
@@ -108,9 +102,7 @@ void core::eject_disc() {
     dvd_mapping.release();
     start_title_path.clear();
     disc_title_id = 0;
-    title_drive_timing = -1;
-    title_disk_us = 0;
-    title_fixes = {};
+    take_title_quirks();
     apply_drive_timing();
 }
 

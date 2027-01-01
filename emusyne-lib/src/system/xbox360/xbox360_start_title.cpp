@@ -40,6 +40,8 @@ bool core::insert_title(read_file_buf &file) {
     start_title_path.insert(0, "\\Device\\Harddisk0\\Partition1\\");
     start_title_now = frames ? start_title_step::done : start_title_step::waiting; // (given to a running console: at its next power-on)
     disc_title_id = title.title_id;
+    take_title_quirks();
+    apply_drive_timing();
     std::fprintf(stderr, "[xbox360] no disc: title %08X in a package (%s), to be started from the hard drive; its licenses: %s\n", title.title_id,
                  file.name, title.licenses.text());
     // The dashboard starts packages Microsoft signed (LIVE, PIRS) alone: XAM's opening for it refuses a console's own (0x81682470),

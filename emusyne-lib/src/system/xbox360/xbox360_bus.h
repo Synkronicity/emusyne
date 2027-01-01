@@ -1231,7 +1231,16 @@ struct core final : jsm_system {
     std::span<const title_fix> title_fixes;
     std::atomic<u32> title_fixes_made{};
     u64 title_fixes_from{}; // the frame its disc came at
+    void take_title_quirks();
     void apply_title_fixes(u32 page);
+    // The vertical blanks each picture of a game that never flips takes at least (pictures_ahead, xenos_cp): the frontend's (0: nothing
+    // chosen; -1: none, whatever the title), else the title's own (title_quirks::pictures_a_vblank). As the original Xbox's.
+    std::atomic<i32> frame_limit{0};
+    std::atomic<u32> title_pictures_a_vblank{0};
+    [[nodiscard]] u32 held_frame_limit() const {
+        const i32 chosen = frame_limit.load(std::memory_order_relaxed);
+        return chosen ? static_cast<u32>(std::max(0, chosen)) : title_pictures_a_vblank.load(std::memory_order_relaxed) ? 1 : 0;
+    }
     void apply_drive_timing();
     bool stop_reported{};
     bool io_described{};

@@ -291,16 +291,52 @@ int main() {
             return mmio(cp, REG::CP_RB_WPTR, n);
         };
         const auto past = [&] { return cp.idle() && cp.file[0x2005] == 100 + pictures; };
+        const auto blank = [&] { cp.frame.fetch_add(1); };
+        cp.frame = 100;
         check(picture() && past(), "a picture ahead of the GPU");
+        blank();
         check(picture() && !past(), "the second's wait holds while the first is not drawn");
         check(cp.retry(why, sizeof why) && !past(), "and still does");
         ++drawn;
         check(cp.retry(why, sizeof why) && past(), "until it is");
+        blank();
         check(picture() && !past(), "the third's holds for the second");
         clock += 30'000'000;
         check(cp.retry(why, sizeof why) && past(), "but not for ever");
         drawn = handed + 100; // a GPU faster than the display
         check(picture() && past() && picture() && past() && picture() && past(), "none for a GPU that is done");
+        // A frame limit: no more pictures than vertical blanks.
+        cp.picture_blanks = 1;
+        blank(), blank();
+        check(picture() && past() && picture() && past(), "with a limit, two in a blank");
+        for (u32 k = 0; k < 3; ++k) {
+            check(picture() && !past() && cp.retry(why, sizeof why) && !past(), "one more than the display shows holds");
+            blank();
+            check(cp.retry(why, sizeof why) && past(), "for its vertical blank");
+        }
+        for (u32 k = 0; k < 5; ++k) blank();
+        check(picture() && past() && picture() && past() && picture() && !past(), "after blanks without one, two and no more");
+        blank();
+        check(cp.retry(why, sizeof why) && past(), "and one a blank from there");
+        for (u32 k = 0; k < 20; ++k) check((blank(), picture()) && past(), "a game that paces itself never waits");
+        cp.frame = 7;
+        check(picture() && past(), "none with the count gone back");
+        // One every two (30 a second).
+        cp.picture_blanks = 2;
+        cp.frame = 200;
+        check(picture() && past(), "one every two blanks");
+        u32 passed = 0;
+        for (u32 k = 0, held = 0; k < 20; ++k) {
+            if (!held) picture();
+            else cp.retry(why, sizeof why);
+            held = !past();
+            passed += !held;
+            blank();
+        }
+        check(passed == 10, "ten in twenty");
+        cp.retry(why, sizeof why), blank(), blank(), cp.retry(why, sizeof why);
+        cp.picture_blanks = 0;
+        check(past() && picture() && past() && picture() && past() && picture() && past(), "and no limit again");
         cp.async_resolves = false;
         cp.port = port_was;
     }

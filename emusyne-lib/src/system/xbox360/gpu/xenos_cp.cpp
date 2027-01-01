@@ -87,7 +87,7 @@ void core::reset() {
     pending.clear();
     taken_back = {};
     late_interrupts.clear();
-    picture_jobs = {}, picture_new = false, pictures_hold_end = 0;
+    picture_jobs = {}, picture_new = false, picture_turn = pictures_hold_end = 0;
     late_writes.clear();
     pending_job = handed_job = ram_job = data_job = sync_job = 0;
     jobs_unsettled = false;

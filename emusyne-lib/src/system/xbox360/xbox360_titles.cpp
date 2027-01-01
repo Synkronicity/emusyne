@@ -94,6 +94,8 @@ constexpr title_entry titles[] = {
     // walk to Armadillo: 22-25 pictures a second at none, 29 at 200 us, the longest picture 133 ms and 50-67; the loading before it no
     // longer). Not for all: Halo 3 copies a map the same way and waits for it, its first level 8 s at none and 27 at 200 us (on an M4).
     {0x5454082B, "Red Dead Redemption", {.disk_us = 200}},
+    // It resolves each picture into the buffer on screen and waits for the GPU alone: 70 to 90 a second on a Steam Deck, the GPU full.
+    {0x5841096A, "Hydro Thunder Hurricane", {.pictures_a_vblank = 1}},
 };
 
 constexpr bool title_ids_unique() {
@@ -119,6 +121,19 @@ title_quirks quirks_of(u32 title_id) {
     for (const title_entry &t : titles)
         if (t.id == title_id) return t.quirks;
     return {};
+}
+
+// What the title put in (disc_title_id: a disc's, or a package's from the hard drive) needs; 0: nothing. The caller applies the
+// drive's timing.
+void core::take_title_quirks() {
+    const title_quirks quirks = quirks_of(disc_title_id);
+    title_drive_timing = quirks.drive_timing;
+    title_disk_us = quirks.disk_us;
+    title_pictures_a_vblank.store(quirks.pictures_a_vblank, std::memory_order_relaxed);
+    // XBOX360_TITLE_FIXES=0 (a test's): the game's code as its disc has it.
+    title_fixes = test_env("XBOX360_TITLE_FIXES") && test_env("XBOX360_TITLE_FIXES")[0] == '0' ? std::span<const title_fix>{} : quirks.fixes;
+    title_fixes_made.store(0, std::memory_order_relaxed);
+    title_fixes_from = frames;
 }
 
 // Before the first word of a page's code is read, on the thread that has just fetched from it (scan_code_page): no block or trace

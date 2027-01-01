@@ -1578,15 +1578,15 @@ void set_xbox_scaling_setting(AppSettings &settings, int value)
 // A game's frame limit, its own setting: the display's (0, as kept: no setting), a frame every vblank at most
 // (1: a title that draws its menus faster than the screen shows them stops at 60 a second), every two (2: one
 // that swings between 60 and 30 holds a steady 30), or none (3).
-int xbox_frame_limit_setting(AppSettings &settings, const std::string &game_id)
+int xbox_frame_limit_setting(AppSettings &settings, jsm::systems which, const std::string &game_id)
 {
-    const char *core_key = AppSettings::sys_to_core_key(jsm::systems::XBOX);
+    const char *core_key = AppSettings::sys_to_core_key(which);
     if (!core_key || game_id.empty()) return 0;
     return std::clamp(settings.get_game_video_option(core_key, game_id.c_str(), "frame_limit"), 0, 3);
 }
-void set_xbox_frame_limit_setting(AppSettings &settings, const std::string &game_id, int value)
+void set_xbox_frame_limit_setting(AppSettings &settings, jsm::systems which, const std::string &game_id, int value)
 {
-    const char *core_key = AppSettings::sys_to_core_key(jsm::systems::XBOX);
+    const char *core_key = AppSettings::sys_to_core_key(which);
     if (!core_key || game_id.empty()) return;
     if (value <= 0) settings.clear_game_video_option(core_key, game_id.c_str(), "frame_limit");
     else settings.set_game_video_option(core_key, game_id.c_str(), "frame_limit", std::min(value, 3));
@@ -1607,9 +1607,9 @@ int xbox_display_frame_limit(double machine_fps)
     const int whole = int(vblanks + 0.5);
     return whole >= 2 && whole <= 4 && std::abs(vblanks - whole) <= 0.03 * whole ? whole : 0;
 }
-int xbox_frame_limit_vblanks(AppSettings &settings, const std::string &game_id, double machine_fps)
+int xbox_frame_limit_vblanks(AppSettings &settings, jsm::systems which, const std::string &game_id, double machine_fps)
 {
-    const int choice = xbox_frame_limit_setting(settings, game_id);
+    const int choice = xbox_frame_limit_setting(settings, which, game_id);
     return choice == 0 ? xbox_display_frame_limit(machine_fps) : choice == 3 ? -1 : choice;
 }
 int xbox_title_pictures_a_vblank([[maybe_unused]] const full_system *fsys)
@@ -1618,7 +1618,22 @@ int xbox_title_pictures_a_vblank([[maybe_unused]] const full_system *fsys)
     if (fsys && fsys->sys && fsys->sys->kind == jsm::systems::XBOX)
         return static_cast<int>(static_cast<const XBOX::core *>(fsys->sys)->title_pictures_a_vblank.load(std::memory_order_relaxed));
 #endif
+#if EMUSYNE_HAS_CORE(xbox360)
+    if (fsys && fsys->sys && fsys->sys->kind == jsm::systems::XBOX360)
+        return static_cast<int>(static_cast<const XBOX360::core *>(fsys->sys)->title_pictures_a_vblank.load(std::memory_order_relaxed));
+#endif
     return 0;
+}
+bool x360_game_never_flips([[maybe_unused]] const full_system *fsys)
+{
+#if EMUSYNE_HAS_CORE(xbox360)
+    if (fsys && fsys->sys && fsys->sys->kind == jsm::systems::XBOX360) {
+        const auto &x360 = *static_cast<const XBOX360::core *>(fsys->sys);
+        return x360.title_pictures_a_vblank.load(std::memory_order_relaxed) ||
+               x360.xenos_gpu.cp.front_resolves.load(std::memory_order_relaxed) > x360.perf_flips.load(std::memory_order_relaxed);
+    }
+#endif
+    return false;
 }
 std::string xbox_frame_limit_name(int value, double machine_fps, int title_pictures)
 {
@@ -3024,7 +3039,7 @@ void imgui_emusyne_app::follow_xbox_render_scale()
     u32 frame_limit = 0;
     if (fsys && fsys->sys && fsys->sys->kind == jsm::systems::XBOX) {
         auto &xbox = *static_cast<XBOX::core *>(fsys->sys);
-        xbox.frame_limit.store(xbox_frame_limit_vblanks(settings, xbox_game_id(fsys),
+        xbox.frame_limit.store(xbox_frame_limit_vblanks(settings, jsm::systems::XBOX, xbox_game_id(fsys),
                                                         fsys->output.display ? fsys->output.display->fps : 0.0),
                                std::memory_order_relaxed);
         frame_limit = xbox.held_frame_limit();
@@ -20994,6 +21009,10 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                 if (fsys->sys->kind == jsm::systems::XBOX)
                     pace |= i64(static_cast<XBOX::core *>(fsys->sys)->held_frame_limit() + 1) << 16;
 #endif
+#if EMUSYNE_HAS_CORE(xbox360)
+                if (fsys->sys->kind == jsm::systems::XBOX360)
+                    pace |= i64(static_cast<XBOX360::core *>(fsys->sys)->held_frame_limit() + 1) << 16;
+#endif
             }
             if (pace != pace_seen) {
                 if (pace_seen >= 0) fsys->restart_fps_average();
@@ -22754,8 +22773,13 @@ static int vulkan_main(imgui_emusyne_app &app) {
         }
 #endif
 #if EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN)
-        if (app.fsys && app.fsys->sys && app.which == jsm::systems::XBOX360)
-            static_cast<XBOX360::core *>(app.fsys->sys)->display_follows.store(app.vrr_display, std::memory_order_relaxed);
+        if (app.fsys && app.fsys->sys && app.which == jsm::systems::XBOX360) {
+            auto &x360 = *static_cast<XBOX360::core *>(app.fsys->sys);
+            x360.display_follows.store(app.vrr_display, std::memory_order_relaxed);
+            x360.frame_limit.store(xbox_frame_limit_vblanks(app.settings, jsm::systems::XBOX360, app.fsys->game_settings_id(),
+                                                            app.fsys->output.display ? app.fsys->output.display->fps : 0.0),
+                                   std::memory_order_relaxed);
+        }
 #endif
         paced_refresh = paces_to_refresh ? refresh_after(frame_work_ns + 500'000 + present_lead_ns) : 0;
         app.host_display_due_by = 0;

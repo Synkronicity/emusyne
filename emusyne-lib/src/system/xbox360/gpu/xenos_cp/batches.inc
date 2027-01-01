@@ -41,14 +41,17 @@ bool core::pictures_ahead() {
         const char *e = test_env("XBOX360_PICTURES_AHEAD");
         return e ? std::min<size_t>(std::strtoul(e, nullptr, 0), 8) : size_t{2};
     }();
-    if (!most || !picture_new || !prompt_interrupts() || !renderer.finished || !port.gpu_clocks) return false;
-    const u64 job = picture_jobs[most - 1], now = port.gpu_clocks(port.context);
-    if (job && job <= handed_job && !renderer.finished(renderer.context, job)) {
-        if (!pictures_hold_end) pictures_hold_end = now + PICTURES_HOLD_MOST;
+    if (!picture_new || !prompt_interrupts() || !renderer.finished || !port.gpu_clocks) return false;
+    const u64 job = most ? picture_jobs[most - 1] : 0, now = port.gpu_clocks(port.context), blank = frame.load(std::memory_order_relaxed);
+    const u32 blanks = picture_blanks.load(std::memory_order_relaxed);
+    if (picture_turn > blank + blanks) picture_turn = blank; // (the count went back, a saved state; or the limit is a lower one)
+    if ((job && job <= handed_job && !renderer.finished(renderer.context, job)) || blank < picture_turn) {
+        if (!pictures_hold_end) pictures_hold_end = now + PICTURES_HOLD_MOST + blanks * BLANK_MOST;
         if (now < pictures_hold_end) return true;
     }
     pictures_hold_end = 0;
     picture_new = false;
+    picture_turn = std::max(picture_turn, blank ? blank - 1 : 0) + blanks; // (a blank early at most, so that one that came late costs none)
     return false;
 }
 
