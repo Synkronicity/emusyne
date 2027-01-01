@@ -3913,7 +3913,12 @@ bool core::device_timeline_step(u64 &until) {
         bool ahead_ok = gpu_thread && real_time && ahead_on;
         if (blank_trail) blank_trail_now.ahead_seen = blank_trail_now.ahead_done = 0;
         const machine_guard guard(*this, [&] {
-            if (ahead_ok && rt_machine_at(host_clock.counter()) >= xenos_gpu.display_due.load(std::memory_order_relaxed)) {
+            // Only what this thread's own loop below would send, up to `end`: not in a pause past the frame's end, nor past the
+            // clock's limit while the frontend is away. The host's clock goes on through a pause, and an event sent ahead then is
+            // an interrupt raised into a held machine and a display's time the machine has to catch up with after it: no vertical
+            // blank for as long as the wait was.
+            const u64 due = xenos_gpu.display_due.load(std::memory_order_relaxed);
+            if (ahead_ok && due <= end && rt_machine_at(host_clock.counter()) >= due) {
                 if (blank_trail && !blank_trail_now.ahead_seen)
                     blank_trail_now.ahead_seen = host_clock.counter(), blank_trail_now.ahead_due = xenos_gpu.display_due.load(std::memory_order_relaxed),
                     blank_trail_now.ahead_blanks = xenos_gpu.vblanks;
