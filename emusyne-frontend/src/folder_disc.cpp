@@ -263,6 +263,15 @@ fs::path game_files_folder(const fs::path &picked) {
     return fs::is_directory(picked, ec) && !game_program(picked).empty() ? picked : fs::path{};
 }
 
+// One folder's name and another's: on Windows the same in capitals and small letters, a drive's letter too.
+static bool same_name(const fs::path &a, const fs::path &b) {
+#ifdef _WIN32
+    return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_EQUAL;
+#else
+    return a == b;
+#endif
+}
+
 std::string folder_game_name(const fs::path &folder, const std::vector<std::string> &games_folders) {
     const auto whole = [](const fs::path &p) {
         std::error_code ec;
@@ -272,8 +281,12 @@ std::string folder_game_name(const fs::path &folder, const std::vector<std::stri
     const fs::path game = whole(folder);
     std::string name = game.filename().generic_string();
     for (const std::string &root : games_folders) {
-        const fs::path under = game.lexically_relative(whole(root));
-        if (under.empty() || under == "." || *under.begin() == "..") continue;
+        const fs::path above = whole(root);
+        auto at = game.begin(), part = above.begin();
+        while (at != game.end() && part != above.end() && same_name(*at, *part)) ++at, ++part;
+        if (part != above.end() || at == game.end()) continue; // not in it, or it itself
+        fs::path under;
+        for (; at != game.end(); ++at) under /= *at;
         if (std::string longer = under.generic_string(); longer.size() > name.size()) name = std::move(longer);
     }
     return name;
