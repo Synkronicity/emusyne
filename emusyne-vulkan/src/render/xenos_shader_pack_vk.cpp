@@ -2472,6 +2472,18 @@ void xenos_renderer::warm_ahead() {
             second.color[0] = gamma;
             queued(second);
         }
+        // And one that writes several targets for every smaller number of them too: games draw such programs into fewer than they
+        // write, and the pixel code is compiled anew for the number of targets. (Far Cry 3's first start with its disc's 5,893
+        // programs compiled before it: 820 write four targets, and of the 98 pipelines that took 50 ms and more at its first
+        // scene's draws, 13.9 s of the compile threads, 80 were such programs drawn into three targets, 12.3 s, and 3 into one.)
+        if (!placed && !like)
+            for (u32 targets = outputs - 1; targets; --targets) {
+                if (r.color[targets] == 0) continue;
+                recipe fewer = r;
+                for (u32 i = targets; i < 4; ++i) fewer.color[i] = 0;
+                if (fewer.mask != 0xffff) fewer.mask = (1u << 4 * targets) - 1;
+                queued(fewer);
+            }
     }
     for (const recipe &s : bare) {
         formats color{};
