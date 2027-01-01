@@ -20,6 +20,8 @@
 #include <cstring>
 
 #include "helpers/lzma.h"
+#include "helpers/lzo.h"
+#include "helpers/lzx.h"
 #include "helpers/test_env.h"
 #include "render/vk_context.h"
 #ifdef EMUSYNE_VULKAN_INFLATES
@@ -110,6 +112,70 @@ static u64 look_in_lzma(X::shader_scan &scan, std::span<const u8> image, u64 fro
         at = after - 1;
     }
     return streams;
+}
+
+// Unreal Engine 3's packages are packed in blocks of 128 KB, each by itself, behind a list of them: C1832A9Eh, a block's
+// unpacked size, the packed and the unpacked bytes of all, then those of each (big-endian words here). The blocks are LZO1X
+// (Mirror's Edge, Mass Effect 2) or LZX in the console's frames with a window of 128 KB (Mass Effect 3, Batman: Arkham City);
+// nothing says which, so the one that unpacked the block before is tried first. Mirror's Edge's Engine.xxx holds 24 containers
+// as it is and 1,237 in its blocks, one package of Batman none and 1,662. The lists of one package stand one behind the other
+// and what they hold goes on from one to the next: the end of the one before is kept.
+static u64 look_in_packages(X::shader_scan &scan, std::span<const u8> image, u64 from, u64 end, u64 &after, std::vector<u8> &out, lzx &frames, bool &frames_first,
+                            std::vector<X::found_program> &found, std::vector<u64> &again) {
+    constexpr u32 MOST = 256u << 20, BLOCKS = 4096;
+    constexpr size_t KEPT = 64u << 10;
+    const u8 *const data = image.data();
+    const u64 size = image.size();
+    const auto word = [&](u64 at) { return u32{data[at]} << 24 | u32{data[at + 1]} << 16 | u32{data[at + 2]} << 8 | u32{data[at + 3]}; };
+    u64 lists = 0;
+    for (u64 at = std::max(from, after); at < end && at + 24 <= size; ++at) {
+        const u8 *const next = static_cast<const u8 *>(std::memchr(data + at, 0x9e, static_cast<size_t>(std::min(end, size - 24) - at)));
+        if (!next) break;
+        at = static_cast<u64>(next - data);
+        if (word(at) != 0x9e2a83c1) continue;
+        const u32 block = word(at + 4), packed = word(at + 8), unpacked = word(at + 12);
+        if (block < 0x8000 || block > 0x100000 || (block & (block - 1)) || !unpacked || unpacked > MOST) continue;
+        const u32 blocks = (unpacked - 1) / block + 1;
+        u64 at_block = at + 16 + 8ull * blocks;
+        if (blocks > BLOCKS || at_block + packed > size) continue;
+        u64 all_packed = 0, all_unpacked = 0;
+        bool fits = true;
+        for (u32 i = 0; i < blocks; ++i) {
+            const u32 p = word(at + 16 + 8ull * i), u = word(at + 20 + 8ull * i);
+            fits = fits && p && u && u <= block;
+            all_packed += p, all_unpacked += u;
+        }
+        if (!fits || all_packed != packed || all_unpacked != unpacked) continue;
+        if (at != after) out.clear();
+        else if (out.size() > KEPT) out.erase(out.begin(), out.end() - static_cast<std::ptrdiff_t>(KEPT));
+        size_t to = out.size();
+        out.resize(to + unpacked);
+        bool any = false;
+        for (u32 i = 0; i < blocks; ++i) {
+            const u32 p = word(at + 16 + 8ull * i), u = word(at + 20 + 8ull * i);
+            const std::span<const u8> in = image.subspan(at_block, p);
+            const std::span<u8> made(out.data() + to, u);
+            bool ok = frames_first ? frames.unpack(in, made) : lzo1x::unpack(in, made);
+            if (!ok && (frames_first ? lzo1x::unpack(in, made) : frames.unpack(in, made))) ok = true, frames_first = !frames_first;
+            // (A block that neither opens, 2 of the 589 of one package of Mass Effect 3, both of data that hardly packs: left as
+            // zeros. A list's first: no list of these.)
+            if (!ok) {
+                if (!i) break;
+                std::fill(made.begin(), made.end(), u8{0});
+            }
+            any = true;
+            at_block += p, to += u;
+        }
+        if (!any) {
+            out.clear();
+            continue;
+        }
+        ++lists;
+        for (size_t shift = 0; shift < 4; ++shift) scan.forget_places(), scan.look_on_disc(std::span<const u8>(out.data() + shift, out.size() - shift), 0, out.size() - shift, found, again);
+        after = at_block;
+        at = after - 1;
+    }
+    return lists;
 }
 
 xenos_host_renderer::~xenos_host_renderer() { detach(); }
@@ -371,6 +437,10 @@ void xenos_host_renderer::program_watch::look_at_disc(X::core &cp, xenos_host_re
         lzma unpacker;
         std::array<std::vector<u8>, 2> unpacked;
         u64 lzma_end = 0, lzma_streams = 0, in_lzma = 0;
+        std::vector<u8> package;
+        lzx frames(17);
+        bool frames_first = false;
+        u64 package_end = 0, package_lists = 0, in_packages = 0;
 #ifdef EMUSYNE_VULKAN_INFLATES
         std::vector<u8> inflated;
         u64 stream_end = 0, streams = 0, in_them = 0;
@@ -427,6 +497,9 @@ void xenos_host_renderer::program_watch::look_at_disc(X::core &cp, xenos_host_re
                         const size_t before = found.size();
                         lzma_streams += look_in_lzma(scan, cp.disc_image, from, std::min(from + STEP, size), lzma_end, unpacker, unpacked, found, again);
                         in_lzma += found.size() - before;
+                        const size_t before_packages = found.size();
+                        package_lists += look_in_packages(scan, cp.disc_image, from, std::min(from + STEP, size), package_end, package, frames, frames_first, found, again);
+                        in_packages += found.size() - before_packages;
                     }
                     if (cp.executable_image)
                         for (u64 at = (from + SECTOR - 1) / SECTOR * SECTOR; at + 4 <= std::min(from + STEP, size); at += SECTOR) {
@@ -469,6 +542,9 @@ void xenos_host_renderer::program_watch::look_at_disc(X::core &cp, xenos_host_re
 #endif
         if (lzma_streams)
             std::fprintf(stderr, "[xenos disc] %llu of them in the %llu LZMA streams on it\n", static_cast<unsigned long long>(in_lzma), static_cast<unsigned long long>(lzma_streams));
+        if (package_lists)
+            std::fprintf(stderr, "[xenos disc] %llu of them in the %llu packed parts of Unreal Engine 3's packages on it\n", static_cast<unsigned long long>(in_packages),
+                         static_cast<unsigned long long>(package_lists));
         if (executables || executables_shut)
             std::fprintf(stderr, "[xenos disc] %llu of them in the %llu executables on it, read as the console loads them; %llu more executables not read, %zu of them to try with the running console's keys\n",
                          static_cast<unsigned long long>(in_executables), static_cast<unsigned long long>(executables), static_cast<unsigned long long>(executables_shut), later.size());
