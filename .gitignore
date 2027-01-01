@@ -56,6 +56,7 @@ mono_crash.*
 x64/
 x86/
 !emusyne-lib/src/component/cpu/x86/
+!emusyne-lib/src/component/cpu/ppc/jit/x64/
 [Ww][Ii][Nn]32/
 [Aa][Rr][Mm]/
 [Aa][Rr][Mm]64/
