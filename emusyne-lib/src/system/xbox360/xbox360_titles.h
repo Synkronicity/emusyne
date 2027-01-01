@@ -26,6 +26,9 @@ struct title_quirks {
     i8 drive_timing{-1};
     // The hard disk's time for each command, in microseconds; 0: none, every command done at once.
     u16 disk_us{};
+    // A game that never flips, each picture drawn straight into the one on screen, and waits for no vertical blank: 1, no more
+    // pictures than blanks, unless the player chose otherwise ("Frame limit", core::frame_limit). 0: as many as it draws.
+    u8 pictures_a_vblank{};
     std::span<const title_fix> fixes;
 };
 title_quirks quirks_of(u32 title_id);

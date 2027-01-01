@@ -123,6 +123,8 @@ struct core {
     // resolves into the surface the display shows (front_address, its 4 KB-aligned base, set by the
     // machine at each frame's scan-out): the guest's frames, as its Present lands there.
     std::atomic<u64> draws_done{0}, resolves_done{0}, front_resolves{0};
+    std::atomic<u32> picture_blanks{0}; // the vertical blanks each of its pictures takes at least (core::held_frame_limit; 0: no limit)
+    void picture_recorded(); // a resolve into that surface is in the batch being recorded (pictures_ahead)
     // The game's display buffers (the machine's: core::swap_resolved): asked as a kept resolve into [begin, end) is recorded
     // whether a picture is finished with it; if so the batch is handed over and swap_compose called, so the picture is
     // composed after that resolve and ahead of the next frame's draws.
@@ -509,6 +511,20 @@ private:
         u64 pushed{};
     };
     std::deque<late_interrupt> late_interrupts;
+    // The pictures of a game that never flips, each a resolve into the buffer on screen (Hydro Thunder Hurricane, Just Cause 2): the
+    // jobs they are in, the newest first. A flip waits for a vertical blank; such a game waits for its callback's INTERRUPT alone,
+    // which comes at once where the work before it stays on the GPU, and ran until the renderer's batches were all in use: 15
+    // pictures ahead, the player's buttons as late and the window's own frames behind them all. The chip's CP is never more than its
+    // pipe's queues ahead. So the first WAIT_REG_MEM after a picture passes once the one before it is done, or after
+    // PICTURES_HOLD_MOST of the GPU's clock. With a frame limit (picture_blanks) also once its vertical blank has come: the chip's CP
+    // waits, not the CPUs, and the picture itself is out already.
+    std::array<u64, 8> picture_jobs{};
+    bool picture_new{};      // one is recorded, no wait passed since
+    u64 picture_turn{};      // the vertical blank (frame) from which on the next may pass
+    u64 pictures_hold_end{}; // 0: not held
+    static constexpr u64 BLANK_MOST = 10'000'000; // of 50 Hz
+    static constexpr u64 PICTURES_HOLD_MOST = 25'000'000; // 50 ms of 500 MHz (a renderer compiling must not stop a game)
+    bool pictures_ahead();
     bool raise_late(char *why, size_t why_size);
     // `why` for XBOX360_FLUSH_CENSUS: 1 a release of kept resolves, 2 a settle, 3 a memory write after the renderer, 4
     // query writes at the ring's end, 5 resolves or exports held, 6 an interrupt, 7 a hand-over.
