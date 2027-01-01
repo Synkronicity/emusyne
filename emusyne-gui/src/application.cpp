@@ -22645,6 +22645,8 @@ static int vulkan_main(imgui_emusyne_app &app) {
 #if defined(__ANDROID__)
     bool surface_stale = false;
 #endif
+    bool gpu_behind = false; // the window's own drawing waited past its time: behind a game's that fills the GPU
+    u32 drawn_in_time = 0;   // frames in a row, since, that would not have
     auto take_image = [&] {
 #if defined(__ANDROID__)
         if (surface_stale) {
@@ -23147,7 +23149,9 @@ static int vulkan_main(imgui_emusyne_app &app) {
         // has no GPU work of its own to wait behind.
         VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
         si.commandBufferCount = 1; si.pCommandBuffers = &cb;
-        if (!paced_refresh) { si.signalSemaphoreCount = 1; si.pSignalSemaphores = &render_done[img]; }
+        // (Or the display waits for it: a GPU that a game keeps full for longer than a refresh.)
+        const bool display_waits = !paced_refresh || gpu_behind;
+        if (display_waits) { si.signalSemaphoreCount = 1; si.pSignalSemaphores = &render_done[img]; }
         {
             jsm::waiting w("the window's frame (vkQueueSubmit)");
             vkQueueSubmit(vk.queue, 1, &si, in_flight[frame]);
@@ -23183,14 +23187,24 @@ static int vulkan_main(imgui_emusyne_app &app) {
             sleep_before_refresh(paced_refresh, present_lead_ns);
             const u64 woke = SDL_GetTicksNS();
             _pr0 += woke - slept;
-            if (vkGetFenceStatus(vk.device, in_flight[frame]) != VK_SUCCESS) {
+            const bool drawn = vkGetFenceStatus(vk.device, in_flight[frame]) == VK_SUCCESS;
+            if (display_waits) {
+                late_ns = 0;
+                // Back to waiting here once the frames have been drawn by now for half a second.
+                if (!drawn) drawn_in_time = 0;
+                else if (++drawn_in_time >= 30) gpu_behind = false;
+            } else if (!drawn) {
                 vkWaitForFences(vk.device, 1, &in_flight[frame], VK_TRUE, UINT64_MAX);
                 late_ns += SDL_GetTicksNS() - woke;
+#if defined(__linux__) && !defined(__ANDROID__)
+                // One frame at a time, each behind all the game has at the GPU, showed 8 of Hydro Thunder Hurricane's 76 pictures a
+                // second on a Steam Deck. From here on two overlap, and the compositor takes each as it is drawn.
+                if (SDL_GetTicksNS() - woke > 6'000'000) gpu_behind = true, drawn_in_time = 0;
+#endif
             }
             if (!g_vsync_virtual.load(std::memory_order_relaxed)) gpu_margin_ns = std::min<u64>(gpu_margin_ns + late_ns, 12'000'000);
-        } else {
-            pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &render_done[img];
         }
+        if (display_waits) { pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &render_done[img]; }
         VkPresentTimeGOOGLE present_time{};
         VkPresentTimesInfoGOOGLE present_times = { VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE };
         if (vk.display_timing && (present_log || g_graph_wants_presents)) {
