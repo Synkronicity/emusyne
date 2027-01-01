@@ -443,6 +443,33 @@ void renderer_blits(const NVxx::chip &model) {
     std::memcpy(&word, b.memory.data() + front + 7 * pitch + 4, 4);
     require(discarded.calls == 1 && word == 0x22000000 + pitch + 4, chip,
             "a copy over part of each row discards nothing");
+    // From memory onto a zeta buffer the renderer holds (the same pitch): drawn there as a picture, the texels one to one,
+    // memory left to the renderer. With another pitch it is no such buffer, and the copy goes through memory.
+    static struct { u32 offset, pitch; } zeta;
+    zeta = {front, pitch};
+    b.gpu.host.renderer.holds_zeta = [](void *, u32 offset, u32 pitch) { return offset == zeta.offset && pitch == zeta.pitch; };
+    b.ram32(front + 2 * pitch + 8, 0x55555555);
+    submit(b, {{0x2300, 1u << 16 | 3}, {0x2304, 2u << 16 | 2}, {0x2308, 4u << 16 | 8}});
+    const auto *draw = b.gpu.host.render_commands.size() == 3
+                           ? std::get_if<NVxx::graphics::draw_capture_t>(&b.gpu.host.render_commands[2]) : nullptr;
+    require(draw != nullptr, chip, "a copy onto a zeta buffer recorded as a draw");
+    if (!draw) return;
+    require(draw->surface_state.color_offset == front && draw->surface_state.pitch == pitch && draw->surface_state.type == 1 &&
+            draw->stages[0].offset == other && draw->stages[0].control1 >> 16 == pitch && draw->records == 4, chip,
+            "the draw from the copy's source to its destination");
+    const auto corner = [&](u32 record, f32 x, f32 y, f32 u, f32 v) {
+        const auto &at = draw->attribute(0, record), &texel = draw->attribute(9, record);
+        return at[0] == x && at[1] == y && texel[0] == u && texel[1] == v;
+    };
+    require(corner(0, 2, 2, 3, 1) && corner(1, 10, 2, 11, 1) && corner(2, 2, 6, 3, 5) && corner(3, 10, 6, 11, 5), chip,
+            "its corners and texels those of the copy");
+    std::memcpy(&word, b.memory.data() + front + 2 * pitch + 8, 4);
+    require(word == 0x55555555 && b.gpu.host.recorded_writes.touches(front + 2 * pitch + 8, front + 2 * pitch + 12) &&
+            b.gpu.host.recorded_reads.touches(other + pitch + 12, other + pitch + 16), chip, "the destination recorded as drawn, the source as read");
+    zeta.pitch = 2 * pitch;
+    submit(b, {{0x2300, 0u << 16 | 0}, {0x2304, 1u << 16 | 0}, {0x2308, 1u << 16 | 1}});
+    std::memcpy(&word, b.memory.data() + front + pitch, 4);
+    require(b.gpu.host.render_commands.size() == 3 && word == 0x22000000, chip, "no zeta buffer of this pitch: copied through memory");
 }
 
 // BLEND_AND takes the BETA object's bits 30:23, and the unused byte of the X8R8G8B8 formats is written as

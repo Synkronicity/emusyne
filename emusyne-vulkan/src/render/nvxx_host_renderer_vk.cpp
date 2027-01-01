@@ -137,6 +137,11 @@ void NVxx_host_renderer::attach(NVxx::core &gpu, void (*call_service)(void *requ
         auto *r = static_cast<service_request *>(context);
         return r->self->blit_source(*r->gpu, offset, pitch, bytes, width, height, format);
     };
+    gpu.host.renderer.holds_zeta = [](void *context, u32 offset, u32 pitch) {
+        const auto &zetas = static_cast<service_request *>(context)->self->zeta_buffers;
+        const auto zeta = zetas.find(offset);
+        return zeta != zetas.end() && zeta->second.pitch == pitch;
+    };
     gpu.host.renderer.batches_waiting = &batches_waiting;
     gpu.host.renderer.take_display = [](void *context, u32 *out, u32 out_stride, u32 width, u32 height) {
         auto *r = static_cast<service_request *>(context);

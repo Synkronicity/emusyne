@@ -949,6 +949,87 @@ bool blit_on_renderer(core &gpu, const target &t, const object_2d &surface, cons
     return true;
 }
 
+// A copy from memory onto a zeta buffer the renderer holds: the words are depths and stencils, and only the renderer's own
+// zeta buffer hides what is drawn after. So it is drawn there as the picture it lies as, and the renderer gives the zeta
+// buffer what was drawn over its memory. (Genma Onimusha's rooms are pictures: each frame it copies the room's depths
+// onto the zeta buffer, and walks its people behind the walls and trees in the picture.)
+bool blit_on_zeta(core &gpu, const target &t, const object_2d &surface, const dma_object &source, s32 in_x, s32 in_y,
+                  s32 out_x, s32 out_y, u32 w, u32 h) {
+    const auto &renderer = gpu.host.renderer;
+    if (!gpu.host.capture_render_commands || !renderer.holds_zeta || t.swizzle || t.patterned || t.bytes != 4 || t.spare.mask ||
+        !(t.operation == SRCCOPY || (t.operation == ROP_AND && t.rop == 0xcc)))
+        return false;
+    const s32 source_pitch = static_cast<s16>(surface.method[SURF_PITCH >> 2]);
+    if (source_pitch <= 0 || t.pitch <= 0 || source_pitch % 64 || t.pitch % 4) return false;
+    const s32 x0 = std::max({out_x, t.x0, 0}), y0 = std::max({out_y, t.y0, 0});
+    const s32 x1 = static_cast<s32>(std::min<s64>(static_cast<s64>(out_x) + w, t.x1)), y1 = static_cast<s32>(std::min<s64>(static_cast<s64>(out_y) + h, t.y1));
+    const s32 source_x = in_x + (x0 - out_x), source_y = in_y + (y0 - out_y);
+    if (x0 >= x1 || y0 >= y1 || source_x < 0 || source_y < 0) return false;
+    const u32 columns = static_cast<u32>(source_x + (x1 - x0)), rows = static_cast<u32>(source_y + (y1 - y0));
+    if (columns * 4ull > static_cast<u32>(source_pitch) || x1 * 4ll > t.pitch || columns > 4096 || rows > 4096) return false;
+    const auto local = [&](const dma_object &dma, u32 offset, u64 length, u32 &address, u64 &begin) {
+        dma_address at;
+        if (offset + length > 0xffffffffull || !gpu.dma_translate(dma, offset, static_cast<u32>(length), at) ||
+            (at.target != dma_target::local && at.target != dma_target::local_tiled))
+            return false;
+        address = at.address;
+        begin = gpu.port.backing_address ? gpu.port.backing_address(gpu.port.context, at.address) : at.address;
+        return begin + length <= gpu.memory_size;
+    };
+    const u64 from_bytes = static_cast<u64>(rows) * static_cast<u32>(source_pitch), to_bytes = static_cast<u64>(y1) * static_cast<u32>(t.pitch);
+    u32 from = 0, to = 0;
+    u64 from_begin = 0, to_begin = 0;
+    if (!local(t.dma, t.offset, to_bytes, to, to_begin) || !renderer.holds_zeta(renderer.context, to, static_cast<u32>(t.pitch)) ||
+        !local(source, surface.method[SURF_OFFSET_SOURCE >> 2], from_bytes, from, from_begin) ||
+        (from_begin < to_begin + to_bytes && to_begin < from_begin + from_bytes))
+        return false;
+    graphics::draw_capture_t draw;
+    draw.surface_state.color_offset = to;
+    draw.surface_state.pitch = static_cast<u32>(t.pitch);
+    draw.surface_state.format = 0x108; // A8R8G8B8, one sample a pixel, in rows
+    draw.surface_state.type = 1;
+    draw.surface_state.clip_w = static_cast<u32>(x1);
+    draw.surface_state.clip_h = static_cast<u32>(y1);
+    // The corners in the target's pixels, the texture's coordinates in its texels, both as they are.
+    draw.prim = 6; // TRIANGLE_STRIP
+    draw.count = draw.records = 4;
+    draw.stride = 2;
+    draw.slot.fill(-1);
+    draw.slot[0] = 0;
+    draw.slot[9] = 1;
+    for (auto &value : draw.constant) value = {0, 0, 0, 1};
+    for (const auto &[right, down] : {std::pair{0, 0}, {1, 0}, {0, 1}, {1, 1}}) {
+        draw.vertices.push_back({static_cast<f32>(right ? x1 : x0), static_cast<f32>(down ? y1 : y0), 0, 1});
+        draw.vertices.push_back({static_cast<f32>(right ? columns : static_cast<u32>(source_x)), static_cast<f32>(down ? rows : static_cast<u32>(source_y)), 0, 1});
+    }
+    static const auto identity = [] {
+        auto constants = std::make_shared<graphics::constant_block>();
+        for (u32 row = 0; row < 4; ++row) (*constants)[row * 5] = std::bit_cast<u32>(1.f);
+        return std::shared_ptr<const graphics::constant_block>(std::move(constants));
+    }();
+    static const auto no_program = std::make_shared<const VSH::program_words>();
+    static const auto plain = std::make_shared<const fixed_function_state>();
+    draw.constants = identity;
+    draw.program = no_program;
+    draw.fixed_function = plain;
+    draw.clip_max = std::bit_cast<u32>(zeta_most[2]);
+    draw.rs.color_mask = 0x01010101;
+    draw.stage_program = 1; // stage 0: 2D
+    auto &stage = draw.stages[0];
+    stage.offset = from;
+    stage.format = 1 | 1 << 3 | 2 << 4 | 0x12 << 8 | 1 << 16; // 2D, A8R8G8B8 in rows, one level
+    stage.control0 = 1u << 30;
+    stage.control1 = static_cast<u32>(source_pitch) << 16;
+    stage.image_rect = columns << 16 | rows;
+    stage.address = 0x30303; // clamped
+    stage.filter = 0x01010000; // the nearest texel
+    draw.final0 = 8; // the texel's color
+    draw.final1 = 0x1800; // and its alpha
+    gpu.note_recorded(draw.surface_state, true, draw.stages, 4);
+    gpu.host.render_commands.emplace_back(std::move(draw));
+    return true;
+}
+
 void discard_covered(core &gpu, const target &t, s32 out_x, s32 out_y, u32 w, u32 h, const std::vector<u8> &readable) {
     if (!gpu.host.renderer.discard || !t.draws_all(colour::native) || t.swizzle || t.patterned ||
         (t.operation == ROP_AND && t.rop != 0xcc) || t.operation == BLEND_AND || t.pitch <= 0)
@@ -1029,6 +1110,7 @@ bool blit(core &gpu, const object_2d &object) {
     const u32 in = object.method[BLIT_POINT_IN >> 2], out = object.method[BLIT_POINT_OUT >> 2], size = object.method[BLIT_SIZE >> 2];
     const u32 w = size & 0xffff, h = size >> 16;
     if (blit_on_renderer(gpu, t, surface, source, static_cast<s16>(in), static_cast<s16>(in >> 16), static_cast<s16>(out), static_cast<s16>(out >> 16), w, h)) return true;
+    if (blit_on_zeta(gpu, t, surface, source, static_cast<s16>(in), static_cast<s16>(in >> 16), static_cast<s16>(out), static_cast<s16>(out >> 16), w, h)) return true;
     if (blit_bytes(gpu, t, surface, source, static_cast<s16>(in), static_cast<s16>(in >> 16), static_cast<s16>(out),
                    static_cast<s16>(out >> 16), w, h))
         return true;
