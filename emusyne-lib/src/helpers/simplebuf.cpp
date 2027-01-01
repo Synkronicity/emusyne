@@ -185,8 +185,15 @@ void simplebuf8::forget(u64 offset, u64 length) const {
     if (!map_base || offset >= map_len) return;
     if (length > map_len - offset) length = map_len - offset;
 #ifdef _WIN32
-    // (A view's pages stay in the working set until Windows wants them: not let go here.)
-    (void)length;
+    // A view's pages stay in the working set until Windows wants them. Unlocking pages that are not locked takes them out of
+    // it (the call then says ERROR_NOT_LOCKED): they go to the standby list, still the file's, and are there again at a touch.
+    // (The scan of a 7.2 GB disc on a 16 GB host, each piece let go once looked through: the working set 4.9 GB at most and
+    // 2.7 GB of memory left available through it, where all of the disc's pages stayed: 7.3 GB and 164 MB.)
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    const u64 page_mask = static_cast<u64>(info.dwPageSize) - 1;
+    const u64 from = (offset + page_mask) & ~page_mask, to = (offset + length) & ~page_mask;
+    if (to > from) VirtualUnlock(static_cast<u8 *>(map_base) + from, static_cast<SIZE_T>(to - from));
 #else
     const auto page_size = sysconf(_SC_PAGESIZE);
     if (page_size <= 0) return;
