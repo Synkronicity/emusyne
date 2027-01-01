@@ -421,8 +421,17 @@ struct machine {
         if (filter > 1) return fail(why, why_size, "a memory export shader's texture filter other than point and linear", c[3]);
         const u32 clamp_x = (c[0] >> 10) & 7, clamp_y = (c[0] >> 13) & 7, border = c[5] & 3;
         const vec border_colour = border == 1 ? vec{0, 0, 0, 1} : border == 2 ? vec{1, 1, 1, 1} : vec{0, 0, 0, 0};
+        // (All its components signed: each texel given its sign before the filter, as the renderer's: texture_signed_bytes.)
+        const bool signed_texels = texture_signed_bytes(c);
         const auto at = [&](i32 x, i32 y) {
-            return address(x, t.width, clamp_x) && address(y, t.height, clamp_y) ? texel(t, static_cast<u32>(x), static_cast<u32>(y)) : border_colour;
+            if (!address(x, t.width, clamp_x) || !address(y, t.height, clamp_y)) return border_colour;
+            vec v = texel(t, static_cast<u32>(x), static_cast<u32>(y));
+            if (signed_texels)
+                for (float &n : v) {
+                    const float byte = std::floor(n * 255.0f + 0.5f);
+                    n = std::max((byte >= 128.0f ? byte - 256.0f : byte) / 127.0f, -1.0f);
+                }
+            return v;
         };
         vec s;
         if (filter == 0) {
@@ -440,7 +449,7 @@ struct machine {
         const float scale = std::ldexp(1.0f, adjust);
         const u32 signs = (c[0] >> 2) & 0xff;
         const bool integer = c[3] & 1;
-        if (t.format == TF_8 || t.format == TF_8_8 || t.format == TF_8_8_8_8) {
+        if (!signed_texels && (t.format == TF_8 || t.format == TF_8_8 || t.format == TF_8_8_8_8)) {
             for (u32 i = 0; i < 4; ++i) {
                 const u32 m = (signs >> (2 * i)) & 3;
                 const float byte = std::floor(s[i] * 255.0f + 0.5f);

@@ -737,7 +737,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 const u32 stride = faces <= 1 ? 0 : volume ? X::volume_stride(f[1] & 0x3f, pitch, height, tiled)
                                                            : X::slice_stride(f[1] & 0x3f, pitch, height, tiled);
                 const u32 tf = f[1] & 0x3f, texel_log2 = X::texel_bytes_log2(tf);
-                const bool ten = X::texture_ten_words(f);
+                const bool ten = X::texture_ten_words(f), signed_bytes = X::texture_signed_bytes(f);
                 const VkFormat words16 = sixteen_words(f);
                 const int kind = ten ? 0 : words16 ? 4 : X::texture_gpu_kind(tf);
                 // A tiled 3D texture of 32-bit texels in 32x32 slices: its texels by the 3D layout (xenos_untile.comp
@@ -755,6 +755,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                                       : tf == X::TF_32_32_FLOAT        ? VK_FORMAT_R32G32_SFLOAT
                                       : tf == X::TF_32_32_32_32_FLOAT  ? VK_FORMAT_R32G32B32A32_SFLOAT
                                       : X::texture_float_texels(tf)    ? VK_FORMAT_R32_SFLOAT
+                                      : signed_bytes                   ? VK_FORMAT_R8G8B8A8_SNORM
                                                                        : TARGET_FORMAT;
                 const size_t texel_bytes = X::texture_as16(tf) || words16 ? 8 : X::texture_half_single(tf) ? 4 : float_vector ? size_t{1} << texel_log2 : normalised16 ? size_t{2} << texel_log2 : packed10 ? 16 : 4;
                 if (kind < 0) {
@@ -1059,9 +1060,11 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             // layout; the rest as RGBA8.
             const u32 tf = f[1] & 0x3f, texel_log2 = X::texel_bytes_log2(tf);
             const bool float_vector = X::texture_float_vector(tf), normalised16 = X::texture_normalised16(tf),
-                       ten = X::texture_ten_words(f), packed10 = X::texture_packed_word(tf) && !ten;
+                       ten = X::texture_ten_words(f), packed10 = X::texture_packed_word(tf) && !ten, signed_bytes = X::texture_signed_bytes(f);
             const VkFormat words16 = sixteen_words(f);
-            const VkFormat unpacked = ten ? PACKED10_FORMAT : words16 ? words16 : tf == X::TF_8 ? VK_FORMAT_R8_UNORM : tf == X::TF_8_8 ? VK_FORMAT_R8G8_UNORM
+            const VkFormat unpacked = ten ? PACKED10_FORMAT : words16 ? words16
+                                  : tf == X::TF_8 ? (signed_bytes ? VK_FORMAT_R8_SNORM : VK_FORMAT_R8_UNORM)
+                                  : tf == X::TF_8_8 ? (signed_bytes ? VK_FORMAT_R8G8_SNORM : VK_FORMAT_R8G8_UNORM)
                                   : X::texture_as16(tf) ? as16_format() : tf == X::TF_16 ? VK_FORMAT_R32_SFLOAT : tf == X::TF_16_16 ? VK_FORMAT_R32G32_SFLOAT
                                   : tf == X::TF_16_16_16_16 || packed10 ? VK_FORMAT_R32G32B32A32_SFLOAT
                                   : X::texture_half_single(tf)     ? VK_FORMAT_R32_SFLOAT
@@ -1070,6 +1073,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                                   : tf == X::TF_32_32_FLOAT        ? VK_FORMAT_R32G32_SFLOAT
                                   : tf == X::TF_32_32_32_32_FLOAT  ? VK_FORMAT_R32G32B32A32_SFLOAT
                                   : X::texture_float_texels(tf)    ? VK_FORMAT_R32_SFLOAT
+                                  : signed_bytes                   ? VK_FORMAT_R8G8B8A8_SNORM
                                                                    : TARGET_FORMAT;
             const size_t texel_bytes = X::texture_sixteen_words(f) && !words16 ? X::host_texel_bytes(tf) : X::host_texel_bytes(f);
             // Decoded before where the same bytes had the same layout: the cached image.
@@ -1105,7 +1109,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 as_blocks &= height % 4 == 0;
                 for (u32 level = 0; level < mip_count; ++level) as_blocks &= mips[level].height % 4 == 0;
             }
-            const VkFormat host = as_blocks ? BLOCK_FORMATS[bc] : unpacked;
+            const VkFormat host = !as_blocks ? unpacked : !signed_bytes ? BLOCK_FORMATS[bc] : bc == 4 ? VK_FORMAT_BC4_SNORM_BLOCK : VK_FORMAT_BC5_SNORM_BLOCK;
             const auto surface_bytes = [as_blocks, texel_bytes, log2 = as_blocks ? X::block_bytes_log2(tf) : 0](u32 w, u32 h) {
                 return as_blocks ? (size_t{(w + 3) / 4} * ((h + 3) / 4)) << log2 : size_t{w} * h * texel_bytes;
             };
@@ -1171,7 +1175,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     }
             } else if (X::texture_compressed(f[1] & 0x3f)) {
                 // DXT: its blocks decoded to RGBA8 here (xenos_texture.h).
-                X::decode_compressed(f[1] & 0x3f, data, size, pitch, width, height, endian, tiled, out);
+                X::decode_compressed(f[1] & 0x3f, data, size, pitch, width, height, endian, tiled, out, signed_bytes);
             } else if (tf == X::TF_16) {
                 // One 16-bit component (its two bytes within the swapped word, as 16-bit float's) by its
                 // sign, times 2^(the exponent adjust), as one 32-bit float.

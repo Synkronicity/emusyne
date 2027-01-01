@@ -153,10 +153,10 @@ private:
         u32 levels{1}; // mip levels
         // Its bytes, about, for the pools' bound.
         size_t bytes() const {
-            const u32 texel = format == VK_FORMAT_R8_UNORM ? 1 : format == VK_FORMAT_R8G8_UNORM ? 2 : format == VK_FORMAT_R32G32B32A32_SFLOAT ? 16
+            const u32 texel = format == VK_FORMAT_R8_UNORM || format == VK_FORMAT_R8_SNORM ? 1 : format == VK_FORMAT_R8G8_UNORM || format == VK_FORMAT_R8G8_SNORM ? 2 : format == VK_FORMAT_R32G32B32A32_SFLOAT ? 16
                               : format == VK_FORMAT_R16G16B16A16_SFLOAT || format == VK_FORMAT_R16G16B16A16_UNORM || format == VK_FORMAT_R32G32_SFLOAT ? 8 : 4;
-            const bool half = format == VK_FORMAT_BC1_RGBA_UNORM_BLOCK || format == VK_FORMAT_BC4_UNORM_BLOCK;
-            const bool one = format == VK_FORMAT_BC2_UNORM_BLOCK || format == VK_FORMAT_BC3_UNORM_BLOCK || format == VK_FORMAT_BC5_UNORM_BLOCK;
+            const bool half = format == VK_FORMAT_BC1_RGBA_UNORM_BLOCK || format == VK_FORMAT_BC4_UNORM_BLOCK || format == VK_FORMAT_BC4_SNORM_BLOCK;
+            const bool one = format == VK_FORMAT_BC2_UNORM_BLOCK || format == VK_FORMAT_BC3_UNORM_BLOCK || format == VK_FORMAT_BC5_UNORM_BLOCK || format == VK_FORMAT_BC5_SNORM_BLOCK;
             return (size_t{width} * height * texel * samples * (levels > 1 ? 4 : 3) / 3) >> (half ? 3 : one ? 2 : 0);
         }
     };

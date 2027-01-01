@@ -208,6 +208,7 @@ bool xenos_renderer::storable(VkFormat format, u32 &image_format) {
         case VK_FORMAT_R16G16B16A16_UNORM: image_format = 6; break;
         case PACKED10_FORMAT: image_format = 7; break;
         case VK_FORMAT_R16G16B16A16_SNORM: image_format = 8; break;
+        case VK_FORMAT_R8G8B8A8_SNORM: image_format = 9; break;
         default: return false;
     }
     static std::map<VkFormat, bool> known;

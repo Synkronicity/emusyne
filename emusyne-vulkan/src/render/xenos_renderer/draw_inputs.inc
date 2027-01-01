@@ -8,7 +8,8 @@ template <u32... FORMATS>
 constexpr bool format_in(u32 format) { return ((u64{1} << FORMATS) | ...) >> (format & 63) & 1; }
 
 // Whether the texels are decoded with their signs already, or carry a sign and value of their own; and the first with their exponent
-// adjust too, but for those that stay as they are (X::texture_ten_words, texture_sixteen_words).
+// adjust too, but for those that stay as they are (X::texture_ten_words, texture_sixteen_words). (Signed bytes are texels of a
+// signed format, the exponent adjust the shader's: X::texture_signed_bytes.)
 bool fetch_decoded(u32 format) { return format_in<24, 25, 26, 7, 54, 16, 17, 55, 56>(format); }
 
 bool fetch_float(u32 format) { return format_in<22, 23, 27, 28, 29, 30, 31, 32, 36, 37, 38>(format); }
@@ -46,7 +47,7 @@ u32 fetch_order(const u32 *w) {
 // view gives that: ordered_view): xenos_ops.glsl's xenos_texel_signs has the bits. 0: the scale alone.
 u32 fetch_code(const u32 *w) {
     const u32 format = w[1] & 0x3f, order = fetch_order(w);
-    const bool signless = fetch_decoded(format) || fetch_float(format);
+    const bool signless = fetch_decoded(format) || fetch_float(format) || X::texture_signed_bytes(w);
     u32 code = signless ? 0 : (w[3] & 1) << 8, fixed = 0, ones = 0;
     for (u32 i = 0; i < 4; ++i) {
         const u32 from = (order >> (3 * i)) & 7, sel = (w[3] >> (1 + 3 * i)) & 7;
@@ -69,7 +70,7 @@ u16 fetch_bound(const u32 *w) {
     if (format_in<24, 25, 26, 27, 28, 29, 30, 31, 32>(format) && fetch_float(format)) return xenos_shader_generator::FETCH_HALF;
     if (fetch_float(format)) return 0;
     // Integer texels; and those decoded with their signs, which the shader is not told of.
-    const bool signs = fetch_decoded(format) && ((w[0] >> 2) & 0xff);
+    const bool signs = (fetch_decoded(format) && ((w[0] >> 2) & 0xff)) || X::texture_signed_bytes(w);
     return (w[3] & 1) || signs ? xenos_shader_generator::FETCH_FINITE : xenos_shader_generator::FETCH_UNIT;
 }
 

@@ -320,6 +320,32 @@ void tiled_and_linear_places() {
     }
 }
 
+// Textures held as signed texels: those whose fetch reads every component as signed, and a DXT5A block's endpoints as signed bytes.
+void signed_bytes() {
+    const auto fetch = [](u32 format, u32 signs, u32 swizzle, bool integer = false) {
+        return std::array<u32, 6>{2u | signs << 2, format, 0, u32{integer} | swizzle << 1, 0, 0};
+    };
+    constexpr u32 XYZW = 0 | 1 << 3 | 2 << 6 | 3 << 9, XY01 = 0 | 1 << 3 | 4 << 6 | 5 << 9;
+    check(texture_signed_bytes(fetch(TF_8_8, 0x55, XYZW).data()), "8:8, all signed");
+    check(texture_signed_bytes(fetch(TF_8_8, 0x05, XY01).data()), "8:8, the two read signed, the rest constants");
+    check(!texture_signed_bytes(fetch(TF_8_8, 0x05, XYZW).data()), "8:8, two of four signed");
+    check(!texture_signed_bytes(fetch(TF_8_8_8_8, 0x15, XYZW).data()), "8:8:8:8, alpha unsigned");
+    check(!texture_signed_bytes(fetch(TF_8_8_8_8, 0x55, XYZW, true).data()), "8:8:8:8, whole numbers");
+    check(!texture_signed_bytes(fetch(TF_DXT1, 0x55, XYZW).data()), "DXT1, which no host has signed");
+    check(texture_decode_bits(fetch(TF_8_8, 0x55, XYZW).data()) != texture_decode_bits(fetch(TF_8_8, 0, XYZW).data()), "the same bytes read either way are two textures");
+    // Endpoints 7 and -7: the six between them 5, 3, 1, -1, -3, -5; as unsigned (7 and 249) they pass through 128. Texel t's index is t & 7.
+    u8 block[8] = {7, 0xf9};
+    u64 indices = 0;
+    for (u32 t = 0; t < 16; ++t) indices |= u64{t & 7} << (3 * t);
+    for (u32 i = 0; i < 6; ++i) block[2 + i] = static_cast<u8>(indices >> (8 * i));
+    u32 out[16];
+    decode_compressed(TF_DXT5A, block, sizeof block, 4, 4, 4, 0, false, out, true);
+    constexpr i32 want[8] = {7, -7, 5, 3, 1, -1, -3, -5};
+    bool right = true;
+    for (u32 t = 0; t < 16; ++t) right &= static_cast<i8>(out[t] & 0xff) == want[t & 7];
+    check(right, "a signed DXT5A block's steps");
+}
+
 // A linear 3D texture's slices lie as a stacked texture's layers, their rows rounded up to 32; a tiled one's as 2D surfaces.
 void volume_slices() {
     check(volume_stride(TF_8_8_8_8, 128, 16, false) == 0x4000, "a linear 96x16x96 volume's slices 32 rows apart (Far Cry 3's ambient light)");
@@ -342,6 +368,7 @@ int main() {
     dxt5_alpha();
     tiled_and_linear_places();
     volume_slices();
+    signed_bytes();
     if (failures) {
         std::printf("xbox360 Xenos texture tests: %d failed\n", failures);
         return 1;

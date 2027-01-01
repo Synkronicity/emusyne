@@ -60,7 +60,7 @@ uvec4 texel_of(const uvec4 w, const texel_form t) {
 
 // The host texel's words as its format has them: 0 8:8:8:8 unsigned normalised, 1 one 32-bit float, 2 two, 3 four, 4 two halves,
 // 5 four, 6 four 16-bit unsigned normalised, 7 10:10:10:2 unsigned normalised, 8 four 16-bit
-// signed normalised.
+// signed normalised, 9 8:8:8:8 signed normalised.
 vec4 image_texel(const uvec4 w, uint image_format) {
     if (image_format == 0u) return unpackUnorm4x8(w.x);
     if (image_format == 1u) return vec4(uintBitsToFloat(w.x), 0.0, 0.0, 1.0);
@@ -68,6 +68,7 @@ vec4 image_texel(const uvec4 w, uint image_format) {
     if (image_format == 3u) return uintBitsToFloat(w);
     if (image_format == 4u) return vec4(unpackHalf2x16(w.x), 0.0, 1.0);
     if (image_format == 5u) return vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));
+    if (image_format == 9u) return unpackSnorm4x8(w.x);
     if (image_format == 8u) return vec4(unpackSnorm2x16(w.x), unpackSnorm2x16(w.y));
     if (image_format == 7u) return vec4(vec3(uvec3(w.x, w.x >> 10, w.x >> 20) & 0x3ffu) / 1023.0, float(w.x >> 30) / 3.0);
     return vec4(unpackUnorm2x16(w.x), unpackUnorm2x16(w.y));
