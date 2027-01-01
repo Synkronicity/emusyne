@@ -31,9 +31,11 @@ xenos_renderer::recipe xenos_renderer::recipe_of(const X::render_command &c, u32
     // PA_SU_SC_MODE_CNTL's culling and winding (bits 0-2); bit 3 alpha to mask (RB_COLORCONTROL bit 4:
     // the multisample state's alpha to coverage; packs made before had it 0, their meaning kept); bit 4
     // clipping off (PA_CL_CLIP_CNTL CLIP_DISABLE, bit 16): the host's depth clamp, where it has one
-    // (make_pipeline; packs made before had it 0: those draws' pipelines are made again).
+    // (make_pipeline; packs made before had it 0: those draws' pipelines are made again); bit 5 polygons as their edges
+    // (render_command::as_edges; such draws stopped the machine before, so no pack has one without it).
     r.mode = (c.reg(CTX::PA_SU_SC_MODE_CNTL) & 7) | ((c.reg(CTX::RB_COLORCONTROL) & 0x10) ? 8u : 0u) |
-             (((c.reg(CTX::PA_CL_CLIP_CNTL) >> 16 & 1) || r.prim == RECTANGLE_LIST_PRIM || debug_no_zclip()) && vk->depth_clamp ? 0x10u : 0u);
+             (((c.reg(CTX::PA_CL_CLIP_CNTL) >> 16 & 1) || r.prim == RECTANGLE_LIST_PRIM || debug_no_zclip()) && vk->depth_clamp ? 0x10u : 0u) |
+             (c.as_edges() ? 0x20u : 0u);
     r.depth = c.reg(CTX::RB_DEPTHCONTROL);
     r.msaa = (c.reg(CTX::RB_SURFACE_INFO) >> 16) & 3;
     r.mask = c.reg(CTX::RB_COLOR_MASK) & 0xffff;
@@ -174,7 +176,7 @@ xenos_renderer::fixed_state xenos_renderer::fixed_state_of(const recipe &r, u32 
     primitives = prim == 8 ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST : topology(prim);
     restart = r.restart != 0;
     // PA_SU_SC_MODE_CNTL: bit 0 culls front faces, bit 1 back faces; bit 2 front faces are clockwise.
-    raster.polygonMode = r.wire ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
+    raster.polygonMode = r.wire || (mode & 0x20) ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
     raster.cullMode = ((mode & 1) ? VK_CULL_MODE_FRONT_BIT : 0) | ((mode & 2) ? VK_CULL_MODE_BACK_BIT : 0);
     // A rectangle list is never culled (inferred; no source states it): Dishonored (17559) builds
     // the half-size depth its occlusion queries test from a rectangle drawn with back faces culled

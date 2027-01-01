@@ -218,7 +218,12 @@ bool capture_draw(const u8 *ram, u64 ram_size, render_command &out, bool &record
     if (out.reg(CTX::RB_COLORCONTROL) & 0x10)
         report_unmodelled("xenos draw", "alpha to mask: the host's alpha to coverage (its dither offsets, bits 24-31, not modelled)",
                           out.reg(CTX::RB_COLORCONTROL) >> 24);
-    if ((out.reg(CTX::PA_SU_SC_MODE_CNTL) >> 3) & 3) return fail(why, why_size, "polygon modes", out.reg(CTX::PA_SU_SC_MODE_CNTL));
+    // Polygon modes (as_edges): Far Cry Instincts Predator's first level has triangles drawn as lines (0001012e).
+    if (const u32 su = out.reg(CTX::PA_SU_SC_MODE_CNTL), mode = su >> 3 & 3, front = su >> 5 & 7, back = su >> 8 & 7; mode) {
+        if (mode != 1) return fail(why, why_size, "a polygon mode other than one for each face", su);
+        if (out.as_edges() && (su >> (su & 1 ? 8 : 5) & 7) == 0) report_unmodelled("xenos draw", "polygons drawn as the points at their corners: as their edges", su);
+        else if (!(su & 3) && front != back) report_unmodelled("xenos draw", "front and back faces drawn in different polygon modes: the front's for both", su);
+    }
     // The pixel shader's generated parameters (param_gen, bit 18): its register SQ_CONTEXT_MISC
     // bits 8-15 gets the pixel's position, facing and point coordinates (xenos.frag's
     // xenos_param_gen). Its generated index (gen_index_pix, bit 19) is not modelled yet.

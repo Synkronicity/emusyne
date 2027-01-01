@@ -627,6 +627,13 @@ struct render_command : command_slots, command_registers, command_fields {
     // A resolve's source (RB_COPY_CONTROL bits 0-2): colour targets 0-3, or 4 the depth target (its
     // raw words: depth in bits 8-31, stencil 0-7). The capture refused the rest.
     [[nodiscard]] u32 resolve_source() const { return reg(CTX::RB_COPY_CONTROL) & 7; }
+    // Its triangles or quads are drawn as their edges alone: PA_SU_SC_MODE_CNTL's poly_mode (bits 3-4) 1, and the faces that are not
+    // culled of a kind (bits 5-7 the front's, 8-10 the back's) that is not filled (2): lines (1), or points at the corners (0), which
+    // the host draws as lines too. Rectangle lists stay whole (inferred; Direct3D's clears and a game's full-screen passes).
+    [[nodiscard]] bool as_edges() const {
+        const u32 su = reg(CTX::PA_SU_SC_MODE_CNTL), prim = initiator & 0x3f;
+        return (su >> 3 & 3) == 1 && prim >= 4 && prim != 8 && (su >> (su & 1 ? 8 : 5) & 7) < 2;
+    }
     [[nodiscard]] bool depth_resolve() const { return what == kind::resolve && resolve_source() == 4; }
     // As new but for the registers, the memory of its lists kept.
     void reset() {
