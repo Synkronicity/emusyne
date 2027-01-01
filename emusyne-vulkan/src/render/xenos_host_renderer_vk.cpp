@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <functional>
+#include <unordered_set>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -119,9 +120,18 @@ static u64 look_in_lzma(X::shader_scan &scan, std::span<const u8> image, u64 fro
 // (Mirror's Edge, Mass Effect 2) or LZX in the console's frames with a window of 128 KB (Mass Effect 3, Batman: Arkham City);
 // nothing says which, so the one that unpacked the block before is tried first. Mirror's Edge's Engine.xxx holds 24 containers
 // as it is and 1,237 in its blocks, one package of Batman none and 1,662. The lists of one package stand one behind the other
-// and what they hold goes on from one to the next: the end of the one before is kept.
+// and what they hold goes on from one to the next: the end of the one before is kept. `seam`: for a step of the disc looked
+// through by itself (look_at_step), whose first list may go on from one of a step before it: where that first list stands,
+// what it and those right behind it hold first, and what the last list held last.
+struct package_seam {
+    static constexpr size_t HEAD = 256u << 10;
+    u64 first{~0ull};
+    bool heading{};
+    std::vector<u8> head, tail;
+};
+
 static u64 look_in_packages(X::shader_scan &scan, std::span<const u8> image, u64 from, u64 end, u64 &after, std::vector<u8> &out, lzx &frames, bool &frames_first,
-                            std::vector<X::found_program> &found, std::vector<u64> &again) {
+                            std::vector<X::found_program> &found, std::vector<u64> &again, package_seam *seam = nullptr) {
     constexpr u32 MOST = 256u << 20, BLOCKS = 4096;
     constexpr size_t KEPT = 64u << 10;
     const u8 *const data = image.data();
@@ -146,9 +156,11 @@ static u64 look_in_packages(X::shader_scan &scan, std::span<const u8> image, u64
             all_packed += p, all_unpacked += u;
         }
         if (!fits || all_packed != packed || all_unpacked != unpacked) continue;
-        if (at != after) out.clear();
+        const bool goes_on = at == after;
+        if (!goes_on) out.clear();
         else if (out.size() > KEPT) out.erase(out.begin(), out.end() - static_cast<std::ptrdiff_t>(KEPT));
         size_t to = out.size();
+        const size_t begins = to;
         out.resize(to + unpacked);
         bool any = false;
         for (u32 i = 0; i < blocks; ++i) {
@@ -172,10 +184,77 @@ static u64 look_in_packages(X::shader_scan &scan, std::span<const u8> image, u64
         }
         ++lists;
         for (size_t shift = 0; shift < 4; ++shift) scan.forget_places(), scan.look_on_disc(std::span<const u8>(out.data() + shift, out.size() - shift), 0, out.size() - shift, found, again);
+        if (seam) {
+            if (seam->first == ~0ull) seam->first = at, seam->heading = true;
+            else if (!goes_on) seam->heading = false;
+            if (seam->heading && seam->head.size() < package_seam::HEAD) {
+                const auto list = out.begin() + static_cast<std::ptrdiff_t>(begins);
+                seam->head.insert(seam->head.end(), list, list + static_cast<std::ptrdiff_t>(std::min<size_t>(unpacked, package_seam::HEAD - seam->head.size())));
+            }
+        }
         after = at_block;
         at = after - 1;
     }
+    if (seam && lists) seam->tail.assign(out.end() - static_cast<std::ptrdiff_t>(std::min(out.size(), KEPT)), out.end());
     return lists;
+}
+
+// What one thread looks through the disc with: its unpackers and what they unpack into.
+struct disc_looker {
+    lzma unpacker;
+    std::array<std::vector<u8>, 2> unpacked;
+    std::vector<u8> package;
+    lzx frames{17};
+    bool frames_first{};
+#ifdef EMUSYNE_VULKAN_INFLATES
+    std::vector<u8> inflated;
+#endif
+};
+
+// A step of the disc looked through by itself: what is found in it hangs on the disc alone, not on the steps before it or on
+// the thread that looks, so a pass finds the same programs with any number of threads. `found`: the programs met in it, each
+// once, in the order of the look: as they stand on the disc up to ends[0], in zlib streams up to ends[1], in LZMA streams up
+// to ends[2], the rest in Unreal Engine 3's packages. A stream or a list belongs to the step it begins in, however far it goes.
+struct disc_step {
+    std::vector<X::found_program> found;
+    std::array<size_t, 3> ends{};
+    u64 streams{}, lzma_streams{}, package_lists{}, package_end{};
+    package_seam seam;
+};
+
+static void look_at_step(std::span<const u8> image, u64 from, u64 end, u64 step, bool in_streams, disc_looker &with, disc_step &out) {
+    X::shader_scan scan;
+    std::vector<u64> again;
+    scan.look_on_disc(image, from, from + step, out.found, again);
+    out.ends[0] = out.ends[1] = out.ends[2] = out.found.size();
+    if (!in_streams) return;
+#ifdef EMUSYNE_VULKAN_INFLATES
+    u64 stream_end = 0;
+    out.streams = look_in_streams(scan, image, from, end, stream_end, with.inflated, out.found, again);
+#endif
+    out.ends[1] = out.found.size();
+    u64 lzma_end = 0;
+    out.lzma_streams = look_in_lzma(scan, image, from, end, lzma_end, with.unpacker, with.unpacked, out.found, again);
+    out.ends[2] = out.found.size();
+    with.package.clear();
+    out.package_lists = look_in_packages(scan, image, from, end, out.package_end, with.package, with.frames, with.frames_first, out.found, again, &out.seam);
+    // (A large stream's room is not kept by every thread for the rest of the pass.)
+    constexpr size_t KEPT_ROOM = 16u << 20;
+    const auto let_go = [](std::vector<u8> &room) {
+        if (room.capacity() > KEPT_ROOM) room.clear(), room.shrink_to_fit();
+    };
+    let_go(with.unpacked[0]), let_go(with.unpacked[1]), let_go(with.package);
+#ifdef EMUSYNE_VULKAN_INFLATES
+    let_go(with.inflated);
+#endif
+}
+
+static void name_disc_thread() {
+#if defined(__APPLE__)
+    pthread_setname_np("xenos-disc");
+#elif defined(__linux__)
+    pthread_setname_np(pthread_self(), "xenos-disc");
+#endif
 }
 
 xenos_host_renderer::~xenos_host_renderer() { detach(); }
@@ -402,11 +481,7 @@ void xenos_host_renderer::program_watch::read_disc(X::core &cp, xenos_host_rende
 // hour; a pipeline compiled in the middle of a fight may not be. Once the machine runs, only while it reads nothing itself. A disc
 // put in later is read the same way, behind the game.
 void xenos_host_renderer::program_watch::look_at_disc(X::core &cp, xenos_host_renderer &host) {
-#if defined(__APPLE__)
-    pthread_setname_np("xenos-disc");
-#elif defined(__linux__)
-    pthread_setname_np(pthread_self(), "xenos-disc");
-#endif
+    name_disc_thread();
     constexpr u64 STEP = 8u << 20;
     xenos_renderer &renderer = host.worker->settled_renderer();
     const u8 *read_image = nullptr; // the one read through last, by its mapping
@@ -423,9 +498,16 @@ void xenos_host_renderer::program_watch::look_at_disc(X::core &cp, xenos_host_re
             if (wake.wait_for(guard, std::chrono::milliseconds(500), [this] { return quit; })) return;
             continue;
         }
-        X::shader_scan scan;
         const auto began = std::chrono::steady_clock::now();
         u64 programs = 0;
+        // The programs of this pass by their hashes: each is given on once, where the pass meets it first.
+        std::unordered_set<u64> seen;
+        const auto fresh = [&seen](std::vector<X::found_program> &from, size_t begin, size_t end, std::vector<X::found_program> &to) {
+            u64 taken = 0;
+            for (size_t i = begin; i < end; ++i)
+                if (seen.insert(X::shader_hash(from[i].pixel, from[i].words)).second) to.push_back(std::move(from[i])), ++taken;
+            return taken;
+        };
         // The console's own, in its flash's executables: before the game's, as it draws with them first.
         if (cp.flash_programs)
             if (auto some = std::make_shared<std::vector<X::found_program>>(cp.flash_programs()); !some->empty()) {
@@ -434,17 +516,22 @@ void xenos_host_renderer::program_watch::look_at_disc(X::core &cp, xenos_host_re
             }
         // XBOX360_DISC_STREAMS=0 (a test's): the disc as it is alone.
         static const bool in_streams = !(test_env("XBOX360_DISC_STREAMS") && test_env("XBOX360_DISC_STREAMS")[0] == '0');
-        lzma unpacker;
-        std::array<std::vector<u8>, 2> unpacked;
-        u64 lzma_end = 0, lzma_streams = 0, in_lzma = 0;
-        std::vector<u8> package;
-        lzx frames(17);
-        bool frames_first = false;
-        u64 package_end = 0, package_lists = 0, in_packages = 0;
-#ifdef EMUSYNE_VULKAN_INFLATES
-        std::vector<u8> inflated;
-        u64 stream_end = 0, streams = 0, in_them = 0;
-#endif
+        // While the machine waits for this pass the computer's cores are free for it: the steps are looked through by several
+        // threads, each by itself (look_at_step), and taken in the disc's order. Batman: Arkham City's 56,249 packed parts
+        // were 280 s on one thread of a Steam Deck with its other cores idle; Far Cry 3's 421,162 LZMA streams 336 s on one
+        // thread of a 15 W laptop and 137 s on six, with the same 5,893 programs found. Beside a running machine one thread
+        // looks, as ever. XBOX360_DISC_THREADS=n (a test's): so many.
+        static const u32 crew_most = [] {
+            if (const char *n = test_env("XBOX360_DISC_THREADS")) return std::clamp<u32>(static_cast<u32>(std::atoi(n)), 1, 16);
+            return std::clamp<u32>(std::thread::hardware_concurrency() / 2, 1, 8);
+        }();
+        std::vector<std::unique_ptr<disc_looker>> lookers;
+        lookers.push_back(std::make_unique<disc_looker>());
+        disc_looker &mine = *lookers[0];
+        u64 lzma_streams = 0, in_lzma = 0;
+        u64 package_end = ~0ull, package_lists = 0, in_packages = 0;
+        std::vector<u8> package_tail; // what the last list held last, for one that goes on from it in a later step
+        u64 streams = 0, in_them = 0;
         // Executables: each file begins a sector, and its image is at most this much of the disc behind it. XBOX360_DISC_REPORT=1
         // (a test's): a line for each.
         constexpr u64 SECTOR = 2048, EXECUTABLE_MOST = 256u << 20;
@@ -453,24 +540,28 @@ void xenos_host_renderer::program_watch::look_at_disc(X::core &cp, xenos_host_re
         std::vector<std::pair<u32, u64>> later; // those that the running hypervisor's keys may open: the image's bytes, where it is
         // An executable's programs, looked for where its own stand (at its words) and where what it holds of the game's files may
         // have them: anywhere, or packed.
-        const auto look_in_executable = [&](const std::vector<u8> &loaded, u64 at, std::vector<X::found_program> &found, std::vector<u64> &again) {
-            const size_t before = found.size();
+        const auto look_in_executable = [&](const std::vector<u8> &loaded, u64 at, std::vector<X::found_program> &found) {
+            X::shader_scan scan;
+            std::vector<X::found_program> there;
+            std::vector<u64> again;
             for (size_t shift = 0; shift < 4 && shift < loaded.size(); ++shift)
-                scan.forget_places(), scan.look_on_disc(std::span<const u8>(loaded.data() + shift, loaded.size() - shift), 0, loaded.size() - shift, found, again);
-            const size_t bare = found.size() - before;
+                scan.forget_places(), scan.look_on_disc(std::span<const u8>(loaded.data() + shift, loaded.size() - shift), 0, loaded.size() - shift, there, again);
+            const size_t as_they_are = there.size();
             u64 inside = 0;
 #ifdef EMUSYNE_VULKAN_INFLATES
-            if (u64 inside_end = 0; in_streams) inside = look_in_streams(scan, loaded, 0, loaded.size(), inside_end, inflated, found, again);
+            if (u64 inside_end = 0; in_streams) inside = look_in_streams(scan, loaded, 0, loaded.size(), inside_end, mine.inflated, there, again);
 #endif
-            if (u64 inside_end = 0; in_streams) inside += look_in_lzma(scan, loaded, 0, loaded.size(), inside_end, unpacker, unpacked, found, again);
-            scan.forget_places();
-            ++executables, in_executables += found.size() - before;
+            if (u64 inside_end = 0; in_streams) inside += look_in_lzma(scan, loaded, 0, loaded.size(), inside_end, mine.unpacker, mine.unpacked, there, again);
+            const u64 bare = fresh(there, 0, as_they_are, found), packed = fresh(there, as_they_are, there.size(), found);
+            ++executables, in_executables += bare + packed;
             if (reported)
-                std::fprintf(stderr, "[xenos disc] the executable at byte %llu: an image of %zu KB, %zu programs in it as they are, %zu more in the %llu zlib and LZMA streams in it\n",
-                             static_cast<unsigned long long>(at), loaded.size() >> 10, bare, found.size() - before - bare, static_cast<unsigned long long>(inside));
+                std::fprintf(stderr, "[xenos disc] the executable at byte %llu: an image of %zu KB, %llu programs in it as they are, %llu more in the %llu zlib and LZMA streams in it\n",
+                             static_cast<unsigned long long>(at), loaded.size() >> 10, static_cast<unsigned long long>(bare), static_cast<unsigned long long>(packed),
+                             static_cast<unsigned long long>(inside));
         };
         bool whole = true;
-        for (u64 from = 0; from < size && whole; from += STEP) {
+        auto told = began;
+        for (u64 from = 0; from < size && whole;) {
             for (u32 waited = 0;; ++waited) {
                 {
                     std::unique_lock guard(lock);
@@ -479,54 +570,132 @@ void xenos_host_renderer::program_watch::look_at_disc(X::core &cp, xenos_host_re
                 const u64 read = cp.drives_read.load(std::memory_order_relaxed);
                 if (std::exchange(last_read, read) == read) break;
             }
-            std::vector<X::found_program> found;
-            std::vector<u64> again;
+            // (The machine's drives have read nothing: it has not started. Four steps a thread at a time, so that one slow
+            // step does not leave the others waiting, and the disc's lock is not held long.)
+            const u32 threads = last_read ? 1 : crew_most;
+            const u32 steps = static_cast<u32>(std::min<u64>((size - from + STEP - 1) / STEP, threads == 1 ? 1 : threads * 4));
+            while (lookers.size() < threads) lookers.push_back(std::make_unique<disc_looker>());
+            std::vector<disc_step> looked(steps);
+            std::vector<std::vector<X::found_program>> given(steps);
+            bool ended = false;
             {
                 const std::lock_guard still(cp.disc_moves);
                 if (cp.disc_image.data() != image || cp.disc_image.size() != size) whole = false;
                 else {
-                    scan.look_on_disc(cp.disc_image, from, from + STEP, found, again);
-#ifdef EMUSYNE_VULKAN_INFLATES
-                    if (in_streams) {
-                        const size_t plain = found.size();
-                        streams += look_in_streams(scan, cp.disc_image, from, std::min(from + STEP, size), stream_end, inflated, found, again);
-                        in_them += found.size() - plain;
-                    }
-#endif
-                    if (in_streams) {
-                        const size_t before = found.size();
-                        lzma_streams += look_in_lzma(scan, cp.disc_image, from, std::min(from + STEP, size), lzma_end, unpacker, unpacked, found, again);
-                        in_lzma += found.size() - before;
-                        const size_t before_packages = found.size();
-                        package_lists += look_in_packages(scan, cp.disc_image, from, std::min(from + STEP, size), package_end, package, frames, frames_first, found, again);
-                        in_packages += found.size() - before_packages;
-                    }
-                    if (cp.executable_image)
-                        for (u64 at = (from + SECTOR - 1) / SECTOR * SECTOR; at + 4 <= std::min(from + STEP, size); at += SECTOR) {
-                            if (std::memcmp(image + at, "XEX2", 4)) continue;
-                            bool with_running = false;
-                            const std::vector<u8> loaded = cp.executable_image(cp.disc_image.subspan(at, std::min(size - at, EXECUTABLE_MOST)), {}, with_running);
-                            if (loaded.empty()) {
-                                ++executables_shut;
-                                // (The image's bytes: in its security block, which its header's word at 16 places.)
-                                if (const u64 security = at + (u32{image[at + 16]} << 24 | u32{image[at + 17]} << 16 | u32{image[at + 18]} << 8 | image[at + 19]); with_running && security + 8 <= size)
-                                    later.emplace_back(u32{image[security + 4]} << 24 | u32{image[security + 5]} << 16 | u32{image[security + 6]} << 8 | image[security + 7], at);
-                                if (reported) std::fprintf(stderr, "[xenos disc] the executable at byte %llu: not read%s\n", static_cast<unsigned long long>(at), with_running ? " yet" : "");
-                                continue;
-                            }
-                            look_in_executable(loaded, at, found, again);
+                    const std::span<const u8> disc = cp.disc_image;
+                    // An image on a hard disk is read fastest in its own order (Mirror's Edge's from a USB hard disk: 91 s by
+                    // one thread, 435 s by six that each read their own step, 73 s by six behind one that reads): the
+                    // pass's own thread brings each step's bytes in, one step behind the other, and a step is looked through
+                    // once they are in memory.
+                    std::mutex turn;
+                    std::condition_variable brought;
+                    u32 next = 0, ready = threads == 1 ? steps : 0;
+                    bool stop = false;
+                    std::atomic<u32> done{0};
+                    // The pass's own thread, between its steps: how far the pass is, and whether it is to end.
+                    const auto between = [&] {
+                        renderer.disc_read(std::min(from + u64{done.load(std::memory_order_relaxed)} * STEP, size), size, false);
+                        {
+                            const std::lock_guard guard(lock);
+                            if (!quit) return false;
                         }
-                    // (What a stream or an executable read beyond the step goes with the steps it lies in.)
-                    if (cp.disc_looked) cp.disc_looked(from, std::min(STEP, size - from));
+                        {
+                            const std::lock_guard held(turn);
+                            stop = true;
+                        }
+                        brought.notify_all();
+                        return true;
+                    };
+                    const auto look = [&](disc_looker &with, bool own) {
+                        for (;;) {
+                            u32 i = 0;
+                            {
+                                std::unique_lock held(turn);
+                                brought.wait(held, [&] { return stop || next < ready || next >= steps; });
+                                if (stop || next >= steps) return;
+                                if ((i = next++) + 1 >= steps) brought.notify_all();
+                            }
+                            const u64 at = from + u64{i} * STEP;
+                            look_at_step(disc, at, std::min(at + STEP, size), STEP, in_streams, with, looked[i]);
+                            done.fetch_add(1, std::memory_order_relaxed);
+                            if (own && between()) return;
+                        }
+                    };
+                    std::vector<std::thread> crew;
+                    for (u32 t = 1; t < threads && t < steps; ++t)
+                        crew.emplace_back([&look, with = lookers[t].get()] {
+                            name_disc_thread();
+                            look(*with, false);
+                        });
+                    for (u32 i = 0; i < steps && threads > 1; ++i) {
+                        constexpr u64 PAGE = 4096;
+                        for (u64 at = from + u64{i} * STEP, end = std::min(at + STEP, size); at < end; at += PAGE) static_cast<void>(*static_cast<const volatile u8 *>(disc.data() + at));
+                        {
+                            const std::lock_guard held(turn);
+                            ready = i + 1;
+                        }
+                        brought.notify_one();
+                        if (between()) break;
+                    }
+                    look(mine, true);
+                    for (std::thread &t : crew) t.join();
+                    ended = stop;
+                    for (u32 i = 0; i < steps && !ended; ++i) {
+                        disc_step &s = looked[i];
+                        std::vector<X::found_program> &found = given[i];
+                        const u64 at = from + u64{i} * STEP, end = std::min(at + STEP, size);
+                        fresh(s.found, 0, s.ends[0], found);
+                        in_them += fresh(s.found, s.ends[0], s.ends[1], found), streams += s.streams;
+                        in_lzma += fresh(s.found, s.ends[1], s.ends[2], found), lzma_streams += s.lzma_streams;
+                        // A list that goes on from the last one of a step before: what that one held last and what this step's
+                        // first hold first, looked through together, as one thread has them in one piece.
+                        if (s.seam.first != ~0ull && s.seam.first == package_end && !package_tail.empty()) {
+                            package_tail.insert(package_tail.end(), s.seam.head.begin(), s.seam.head.end());
+                            X::shader_scan scan;
+                            std::vector<X::found_program> between;
+                            std::vector<u64> again;
+                            for (size_t shift = 0; shift < 4 && shift < package_tail.size(); ++shift)
+                                scan.forget_places(), scan.look_on_disc(std::span<const u8>(package_tail.data() + shift, package_tail.size() - shift), 0, package_tail.size() - shift, between, again);
+                            in_packages += fresh(between, 0, between.size(), found);
+                        }
+                        in_packages += fresh(s.found, s.ends[2], s.found.size(), found), package_lists += s.package_lists;
+                        if (s.package_lists) package_end = s.package_end, package_tail = std::move(s.seam.tail);
+                        if (cp.executable_image)
+                            for (u64 x = (at + SECTOR - 1) / SECTOR * SECTOR; x + 4 <= end; x += SECTOR) {
+                                if (std::memcmp(image + x, "XEX2", 4)) continue;
+                                bool with_running = false;
+                                const std::vector<u8> loaded = cp.executable_image(cp.disc_image.subspan(x, std::min(size - x, EXECUTABLE_MOST)), {}, with_running);
+                                if (loaded.empty()) {
+                                    ++executables_shut;
+                                    // (The image's bytes: in its security block, which its header's word at 16 places.)
+                                    if (const u64 security = x + (u32{image[x + 16]} << 24 | u32{image[x + 17]} << 16 | u32{image[x + 18]} << 8 | image[x + 19]); with_running && security + 8 <= size)
+                                        later.emplace_back(u32{image[security + 4]} << 24 | u32{image[security + 5]} << 16 | u32{image[security + 6]} << 8 | image[security + 7], x);
+                                    if (reported) std::fprintf(stderr, "[xenos disc] the executable at byte %llu: not read%s\n", static_cast<unsigned long long>(x), with_running ? " yet" : "");
+                                    continue;
+                                }
+                                look_in_executable(loaded, x, found);
+                            }
+                        // (What a stream or an executable read beyond the step goes with the steps it lies in.)
+                        if (cp.disc_looked) cp.disc_looked(at, end - at);
+                    }
                 }
             }
+            if (ended) return renderer.disc_read(from, size, true);
             if (!whole) break;
-            programs += found.size();
-            renderer.disc_read(std::min(from + STEP, size), size, false);
-            if (!found.empty()) {
+            for (u32 i = 0; i < steps; ++i) {
+                programs += given[i].size();
+                if (given[i].empty()) continue;
                 // (A std::function's target is copied: the programs behind a pointer.)
-                auto some = std::make_shared<std::vector<X::found_program>>(std::move(found));
+                auto some = std::make_shared<std::vector<X::found_program>>(std::move(given[i]));
                 host.run_aside([some](xenos_renderer &r) { r.programs_on_disc(std::move(*some), false); });
+            }
+            from += u64{steps} * STEP;
+            renderer.disc_read(std::min(from, size), size, false);
+            // A line now and then for whoever reads the log: a disc's pass is minutes with nothing else said.
+            if (const auto now = std::chrono::steady_clock::now(); from < size && now - told >= std::chrono::seconds(10)) {
+                told = now;
+                std::fprintf(stderr, "[xenos disc] %llu of %llu MB read, %llu programs so far, %.0f s\n", static_cast<unsigned long long>(from >> 20),
+                             static_cast<unsigned long long>(size >> 20), static_cast<unsigned long long>(programs), std::chrono::duration<double>(now - began).count());
             }
         }
         if (!whole) {
@@ -536,10 +705,8 @@ void xenos_host_renderer::program_watch::look_at_disc(X::core &cp, xenos_host_re
         read_image = image, read_bytes = size;
         std::fprintf(stderr, "[xenos disc] %llu programs in the %llu MB of the game's disc, read in %.1f s\n", static_cast<unsigned long long>(programs),
                      static_cast<unsigned long long>(size >> 20), std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count());
-#ifdef EMUSYNE_VULKAN_INFLATES
         if (streams)
             std::fprintf(stderr, "[xenos disc] %llu of them in the %llu zlib streams on it\n", static_cast<unsigned long long>(in_them), static_cast<unsigned long long>(streams));
-#endif
         if (lzma_streams)
             std::fprintf(stderr, "[xenos disc] %llu of them in the %llu LZMA streams on it\n", static_cast<unsigned long long>(in_lzma), static_cast<unsigned long long>(lzma_streams));
         if (package_lists)
@@ -570,14 +737,13 @@ void xenos_host_renderer::program_watch::look_at_disc(X::core &cp, xenos_host_re
             const auto from = std::chrono::steady_clock::now();
             const u64 before = in_executables, opened_before = executables;
             std::vector<X::found_program> found;
-            std::vector<u64> again;
             for (size_t i = 0; i < later.size(); ++i) {
                 const std::lock_guard still(cp.disc_moves);
                 if (cp.disc_image.data() != image || cp.disc_image.size() != size) break;
                 const u64 at = later[i].second;
                 bool with_running = false;
                 const std::vector<u8> loaded = cp.executable_image(cp.disc_image.subspan(at, std::min(size - at, EXECUTABLE_MOST)), i < 2 ? std::span<const u8>(hypervisor) : std::span<const u8>(), with_running);
-                if (!loaded.empty()) look_in_executable(loaded, at, found, again);
+                if (!loaded.empty()) look_in_executable(loaded, at, found);
                 if (cp.disc_looked) cp.disc_looked(at, std::min(size - at, EXECUTABLE_MOST));
             }
             std::fprintf(stderr, "[xenos disc] %llu more programs in %llu executables that the running console's keys opened, %.1f s after its kernel was up\n",
