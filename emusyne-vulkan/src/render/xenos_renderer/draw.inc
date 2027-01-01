@@ -1749,6 +1749,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             if (format == 30 || format == 24) push.flags |= 32u; // red alone, 16 bits a texel
             if (sf == 2) push.flags |= 8u; // its pixels 10:10:10:2 words, not halves
             if (float32) push.flags |= 64u; // its pixels four 32-bit floats
+            if (push.kind == 4 || (push.kind >= 7 && push.kind <= 9)) push.flags |= (number & 3) << 8;
         }
         return push;
     };
