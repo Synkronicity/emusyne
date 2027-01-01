@@ -621,11 +621,10 @@ bool remove_title_updates(fatx::volume &data, u32 title_id, u32 &removed, std::s
     return true;
 }
 
-u64 last_profile(fatx::volume &data) {
+std::vector<u64> profiles(fatx::volume &data) {
     std::vector<fatx::entry> folders;
-    if (!data.list("Content", folders)) return 0;
-    u64 best = 0;
-    u32 written = 0;
+    if (!data.list("Content", folders)) return {};
+    std::vector<std::pair<u32, u64>> found; // (when written)
     for (const fatx::entry &folder : folders) {
         if (!folder.directory() || folder.name.size() != 16) continue;
         u64 xuid = 0;
@@ -633,10 +632,17 @@ u64 last_profile(fatx::volume &data) {
         if (failed != std::errc{} || end != folder.name.data() + 16 || !xuid) continue; // (0: what every profile shares)
         fatx::entry package;
         if (!data.stat("Content/" + folder.name + "/FFFE07D1/00010000/" + folder.name, package) || package.directory() || !package.size) continue;
-        if (best && package.stamps.written <= written) continue;
-        best = xuid, written = package.stamps.written;
+        found.push_back({package.stamps.written, xuid});
     }
-    return best;
+    std::ranges::stable_sort(found, std::greater{}, &std::pair<u32, u64>::first);
+    std::vector<u64> out;
+    for (const auto &[written, xuid] : found) out.push_back(xuid);
+    return out;
+}
+
+u64 own_profile(const std::vector<u64> &all) {
+    const auto own = std::ranges::find_if_not(all, is_players_profile);
+    return own != all.end() ? *own : all.empty() ? 0 : all.front();
 }
 
 } // namespace xbox360_content

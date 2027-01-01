@@ -395,6 +395,7 @@ set(SOURCE_LIST
         "src/system/xbox360/xbox360_io.cpp"
         "src/system/xbox360/xbox360_drive_timing.cpp"
         "src/system/xbox360/xbox360_dvd.cpp"
+        "src/system/xbox360/xbox360_profiles.cpp"
         "src/system/xbox360/xbox360_start_title.cpp"
         "src/system/xbox360/xbox360_titles.cpp"
         "src/system/xbox360/xbox360_hdd.cpp"

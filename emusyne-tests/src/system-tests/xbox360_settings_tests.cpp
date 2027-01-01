@@ -120,6 +120,13 @@ int main() {
         check(xbox360_content::last_profile(data) == 0, "none of those taken for a profile");
         check(add("E000001234567890", 5, true) && add("E0000000000000AA", 3, true), "two profiles");
         check(xbox360_content::last_profile(data) == 0xE000001234567890ull, "the profile written last");
+        // Those made for players 2 and 3 are on the drive as any other, and player 1's only where there is nothing else.
+        check(add("E0454D5553590002", 20, true) && add("E0454D5553590003", 21, true), "two players' profiles, played with since");
+        check(xbox360_content::profiles(data) == std::vector<u64>{0xE0454D5553590003ull, 0xE0454D5553590002ull, 0xE000001234567890ull, 0xE0000000000000AAull},
+              "every profile, the one written last first");
+        check(xbox360_content::last_profile(data) == 0xE000001234567890ull, "player 1 keeps the own one");
+        check(xbox360_content::own_profile({0xE0454D5553590002ull}) == 0xE0454D5553590002ull && xbox360_content::own_profile({0xE0454D5553590003ull, 0xE0454D5553590001ull}) == 0xE0454D5553590001ull,
+              "a drive with none but those: player 1's made one, or any");
     }
 
     if (failures) {

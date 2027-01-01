@@ -277,7 +277,7 @@ bool core::attach_hard_disk_reader(const disc_reader &reader, std::shared_ptr<vo
     return true;
 }
 
-u64 core::drive_profile() {
+std::vector<u64> core::drive_profiles() {
     struct drive_blocks final : fatx::block_io {
         explicit drive_blocks(ATA::core &drive) : drive(drive) {}
         bool read(u64 offset, std::span<u8> out) override {
@@ -290,10 +290,12 @@ u64 core::drive_profile() {
         [[nodiscard]] bool writable() const override { return false; }
         ATA::core &drive;
     } blocks(sata_hdd.drive);
-    if (!sata_hdd.link.device_attached || blocks.size() < MIN_BYTES) return 0;
+    if (!sata_hdd.link.device_attached || blocks.size() < MIN_BYTES) return {};
     fatx::volume data;
-    return data.open_xbox360_partition(blocks, "data") ? xbox360_content::last_profile(data) : 0;
+    return data.open_xbox360_partition(blocks, "data") ? xbox360_content::profiles(data) : std::vector<u64>{};
 }
+
+u64 core::drive_profile() { return xbox360_content::own_profile(drive_profiles()); }
 
 void core::detach_hard_disk() {
     if (hdd_rd.flush && sata_hdd.drive.read_at) flush_hdd(this);

@@ -29,6 +29,7 @@ void core::apply_guest_patches() {
         const guest_patch &p = list[n];
         // The start of a title on the hard drive: where there is one, but for a console set to start at the dashboard.
         if ((start_title_path.empty() || console_options.start_up == 2) && p.write.front().second == native_call_word(native_call::start_title)) continue;
+        if (console_options.sign_in != 1 && p.write.front().second == native_call_word(native_call::make_profiles)) continue;
         if (p.virtual_addresses) {
             // Translated as thread 0's code sees them; tried again later where any does not translate yet.
             PPC::core *was = running;
@@ -264,6 +265,7 @@ bool core::run_host_call(PPC::core &c, u32 n, u64 &cycles) {
     }
     const auto call = static_cast<native_call>(n);
     if (call == native_call::start_title) return start_title_call(c, cycles);
+    if (call == native_call::make_profiles) return make_profiles_call(c, cycles);
     if (call == native_call::gpu_wait_park) {
         // Its time asleep credited at the wall clock's rate, as a turn's idle park is (the host call's
         // cycles come off the chain's budget, which the run loop counts as run).
