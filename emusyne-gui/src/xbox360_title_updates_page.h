@@ -73,9 +73,9 @@ struct xbox360_title_updates_page {
     void say(std::string text, bool error);
 
     // The disc's game as a list for a controller (console_ui.cpp): its title updates, one or none chosen; those
-    // XboxUnity has for this disc; its downloads, each on or off; and a file to add.
+    // XboxUnity has for this disc; its downloads, each on or off; a file to add; and whether its disc is scanned for shaders.
     struct game_row {
-        enum kind_t { heading, note, no_update, update, find, stop, offer, download, add } kind{heading};
+        enum kind_t { heading, note, no_update, update, find, stop, offer, download, add, scan } kind{heading};
         std::string label, value;
         bool on{};                                  // the update chosen, or the download on
         std::string path;                           // the library's file: an update, a download

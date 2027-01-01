@@ -134,8 +134,17 @@ bool xenos_host_renderer::attach(X::core &core, void (*host_call)(int (*fn)(void
     // XBOX360_DISC_SCAN=0 (tests'): the game's disc is not read for its programs. XBOX360_DISC_WAIT=1 (a headless run's): the
     // machine starts when all of them are built, as behind the application's progress bar.
     if (const char *disc = test_env("XBOX360_DISC_SCAN"); looks_for_programs && worker->settled_renderer().takes_disc_programs() && !(disc && *disc == '0')) {
-        program_watcher.read_disc(core, *this);
-        if (test_env("XBOX360_DISC_WAIT")) worker->settled_renderer().wait_disc();
+        if (holds_disc_scan) {
+            u64 size = 0;
+            {
+                const std::lock_guard still(core.disc_moves);
+                size = core.disc_image.size();
+            }
+            disc_waits = size && !worker->settled_renderer().disc_was_read(size);
+        } else {
+            program_watcher.read_disc(core, *this);
+            if (test_env("XBOX360_DISC_WAIT")) worker->settled_renderer().wait_disc();
+        }
     }
     // XBOX360_FOUND_LOAD=file (a test's; a game's code: under /tmp only): the programs a run found in its memory (XBOX360_FOUND_DUMP's
     // file), as if a pass had found them now: a replay has no memory to look through.
@@ -252,6 +261,11 @@ void xenos_host_renderer::program_watch::stop() {
     wake.notify_all();
     if (thread.joinable()) thread.join();
     if (disc_thread.joinable()) disc_thread.join();
+}
+
+void xenos_host_renderer::scan_disc() {
+    if (!std::exchange(disc_waits, false) || !cp || !worker) return;
+    program_watcher.read_disc(*cp, *this);
 }
 
 void xenos_host_renderer::program_watch::read_disc(X::core &cp, xenos_host_renderer &host) {

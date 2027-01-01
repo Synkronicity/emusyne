@@ -1136,6 +1136,17 @@ struct imgui_emusyne_app {
     void poll_x360_update();           // each frame
     void close_x360_update_wait();
     void start_after_x360_updates(bool looked);
+    // A 360 game's first launch asks whether its disc is scanned for shaders (xbox360_disc_scan_ask.cpp), once the other
+    // shader bars are through; the answer is kept for the game, and the Updates and DLC page changes it.
+    enum class x360_disc_scan_answers { unasked, yes, no };
+    [[nodiscard]] x360_disc_scan_answers x360_disc_scan_answer(u32 title);
+    void set_x360_disc_scan_answer(u32 title, bool yes);
+    void note_x360_disc_scan_title();
+    bool x360_disc_scan_holds_start();
+    u32 x360_disc_scan_title{};     // the starting game's; 0: its disc's title is not known
+    bool x360_disc_scan_asking{};   // the question is up
+    bool x360_disc_scanning{};      // this start reads the disc (the bar says so)
+    u64 x360_disc_scan_asked_ms{};
     void render_xbox_saves_page(xbox_saves_page &page);
     xbox_saves_page xbox_saves;
     // Its Game Content tab (xbox_content_page): the library's content and updates and what the disk holds.

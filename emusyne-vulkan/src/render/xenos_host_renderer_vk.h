@@ -39,6 +39,14 @@ struct xenos_host_renderer {
     bool attach(XBOX360::XENOS::core &cp, void (*call_host)(int (*fn)(void *), void *context) = nullptr, bool background = false);
     [[nodiscard]] xenos_shader_progress shader_progress() const { return worker ? worker->settled_renderer().shader_progress() : xenos_shader_progress{}; }
     void hurry_shaders(bool on) { if (worker) worker->settled_renderer().hurry_pack(on); }
+    // The game's disc is read for the programs it holds as the renderer attaches (program_watch::read_disc). A frontend that
+    // asks its player first sets holds_disc_scan before attach: disc_scan_waits then says whether there is a disc not read
+    // yet, and scan_disc begins the read (shader_progress shows it) or leave_disc leaves it unread at this start.
+    bool holds_disc_scan{};
+    [[nodiscard]] bool disc_scan_waits() const { return disc_waits; }
+    void scan_disc();
+    void leave_disc() { disc_waits = false; }
+    bool disc_waits{};
     void detach();
     [[nodiscard]] bool attached() const { return cp != nullptr; }
     bool vk_validation{};

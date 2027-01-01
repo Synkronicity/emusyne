@@ -1774,7 +1774,8 @@ void console_ui::render_x360_content(imgui_emusyne_app &app, ImDrawList *dl, flo
     if (!page.message.empty())
         text(dl, 19 * s, {x0 + 24 * s, list_y1 + 14 * s}, page.failed ? rgba(255, 140, 90) : rgba(140, 220, 140),
              page.message.c_str(), x1 - x0 - 48 * s);
-    const bool is_switch = focusable(content_focus) && rows[static_cast<size_t>(content_focus)].kind == row_t::download;
+    const bool is_switch = focusable(content_focus) && (rows[static_cast<size_t>(content_focus)].kind == row_t::download ||
+                                                        rows[static_cast<size_t>(content_focus)].kind == row_t::scan);
     const bool is_on = is_switch && rows[static_cast<size_t>(content_focus)].on;
     draw_footer(dl, s, {{"B", "Back"}, {"A", !is_switch ? "Choose" : is_on ? "Turn off" : "Turn on"}});
     if (chosen && focusable(content_focus)) page.choose_row(app, rows[static_cast<size_t>(content_focus)]);
