@@ -164,9 +164,10 @@ void xbox360_saves_page::put_back(imgui_emusyne_app &app, const sb::backup &from
     refresh(app); // (as it is now: a game may have been started on the question)
     if (!blocked.empty()) return say(blocked, true);
     std::string error, close_error;
-    const std::unique_ptr<gc::opened_drive> drive = open_for(app, xbox360_drive_page::drive_in_use(app), true, error);
+    std::unique_ptr<gc::opened_drive> drive = open_for(app, xbox360_drive_page::drive_in_use(app), true, error);
     const bool ok = drive && sb::restore(drive->data, from, app.x360_backups_root(), std::time(nullptr), error);
     if (drive && !gc::close_drive(*drive, close_error) && ok) error = close_error;
+    drive.reset(); // (let go before the page looks at it again)
     const bool done = ok && close_error.empty();
     std::fprintf(stderr, "[saves] %s %s: %s\n", from.game.c_str(), from.when.c_str(), done ? "put back" : error.c_str());
     refresh(app);
