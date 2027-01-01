@@ -1284,6 +1284,13 @@ struct core final : jsm_system {
     mutable std::mutex executables_lock;
     mutable std::vector<std::array<u8, 16>> executables_keys;
     mutable std::unordered_set<u64> executables_tried; // files the flash's kernel was looked through for
+    // The flash's kernel and the places in it to try as a key (its hypervisor's, and the rest's once a search needs them), made
+    // at the first search, and the places of the hypervisor in memory as it last was: in memory alone, as the keys.
+    mutable std::vector<u8> executables_kernel;
+    mutable std::array<std::vector<u32>, 2> executables_places;
+    mutable std::vector<u32> executables_running_places;
+    mutable u64 executables_running_holds{};
+    mutable bool executables_kernel_made{};
     mutable u32 executables_key_misses{};
     void build_rom();
 
