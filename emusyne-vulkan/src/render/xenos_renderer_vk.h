@@ -1981,7 +1981,9 @@ public:
     // The programs on the game's disc, read before the machine starts (xenos_host_renderer::program_watch::look_at_disc), on the
     // worker: as those found in memory, and their jobs queued at once, all of them while the machine waits. disc_read: how far
     // the reading is (shader_progress). wait_disc (XBOX360_DISC_WAIT=1, a headless run's): until all of it is built.
-    void programs_on_disc(std::vector<XBOX360::XENOS::found_program> &&found, bool last);
+    // (`flash`: the console's own, from its flash, which come first and are the same for every game: not in what the bar says
+    // the disc has given.)
+    void programs_on_disc(std::vector<XBOX360::XENOS::found_program> &&found, bool last, bool flash = false);
     void disc_read(u64 done, u64 total, bool ended) {
         disc_bytes.store(done, std::memory_order_relaxed), disc_size.store(total, std::memory_order_relaxed), disc_reading.store(!ended, std::memory_order_release);
     }
@@ -1995,7 +1997,7 @@ public:
     [[nodiscard]] bool disc_was_read(u64 bytes) const;
     // The machine's first commands are in: what is found from here on is built a few at a time (warm_ahead), behind the game.
     bool machine_draws{};
-    std::atomic<u64> disc_bytes{}, disc_size{}, disc_programs{}; // (disc_programs: disc_found, for another thread to read)
+    std::atomic<u64> disc_bytes{}, disc_size{}, disc_programs{}; // (disc_programs: those the disc itself gave, for the bar)
     std::atomic<bool> disc_reading{};
     u64 disc_found{}, disc_queued{};
     [[nodiscard]] bool takes_console_programs() const { return pack && open_states; }
