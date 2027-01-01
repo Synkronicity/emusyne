@@ -39,7 +39,5 @@ struct ACPI {
         bool input_known{}, input{}, active{}, latched{};
     };
     std::array<gpio_pin, 26> gpio{};
-    // GPIO0: the TV-encoder field pin (bit5).
-    bool gpio_field{};
 };
 }

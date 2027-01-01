@@ -133,9 +133,11 @@ bool ACPI::read(u8 offset, u8 width, u32 &value) {
     if (offset >= 0xc0 && offset <= 0xd9 && width == 1) {
         const u8 pin = offset - 0xc0;
         if (pin == 0 && !gpio[0].input_known) {
-            // TV-encoder field pin.
-            gpio_field = !gpio_field;
-            value = gpio[0].control | (gpio_field ? 0x20 : 0) | (gpio[0].latched ? 0x40 : 0);
+            // The TV encoder's field pin: which of the picture's two fields is on, as the encoder's own count of them has it
+            // (SMBUS's encoder_field). D3D's vertical blank handler shows a picture of presentation interval two only
+            // where this says the even one, and reads it more than once a blank.
+            const bool field = bus->gpu.vblank_count() & 1;
+            value = gpio[0].control | (field ? 0x20 : 0) | (gpio[0].latched ? 0x40 : 0);
             return true;
         }
         bool high;
@@ -236,6 +238,5 @@ void ACPI::reset() {
     pm1_control = 0;
     resume_enable = 0x2200;
     gpio = {};
-    gpio_field = false;
 }
 }

@@ -2443,6 +2443,14 @@ i32 pm_test() {
         b.write_io(port, 0x41, 1); // release output
         if (!check(b.read_io(port, 1) == 1 && b.acpi.gpio_output(pin) == -1 && !b.refusal.valid)) return 1;
     }
+    // GPIO0 with no input given: the TV encoder's field pin. It holds however often it is read, and turns with each vertical blank.
+    configure();
+    for (u32 blank = 0; blank < 6; ++blank) {
+        const u32 pin = b.read_io(0x80c0, 1);
+        if (!check(b.read_io(0x80c0, 1) == pin && b.read_io(0x80c0, 1) == pin)) return 1;
+        b.gpu.vblank();
+        if (!check((b.read_io(0x80c0, 1) ^ pin) == 0x20 && !b.refusal.valid)) return 1;
+    }
     // Alternate selection releases the GPIO driver.
     for (u8 pin = 0; pin < 26; ++pin) for (u8 mode = 8; mode < 16; ++mode) {
         configure();
