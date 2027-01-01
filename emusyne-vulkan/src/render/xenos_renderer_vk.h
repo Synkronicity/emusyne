@@ -57,6 +57,7 @@ struct xenos_shader_progress {
     u64 done{}, total{};
     bool general{};
     bool disc{};
+    u64 found{}; // while the disc is read (disc): the programs found on it so far, for the bar to say
 };
 
 // Xenos's renderer (XENOS_GPU_PLAN.md, "The renderer"): draws the command processor's recorded
@@ -1994,7 +1995,7 @@ public:
     [[nodiscard]] bool disc_was_read(u64 bytes) const;
     // The machine's first commands are in: what is found from here on is built a few at a time (warm_ahead), behind the game.
     bool machine_draws{};
-    std::atomic<u64> disc_bytes{}, disc_size{};
+    std::atomic<u64> disc_bytes{}, disc_size{}, disc_programs{}; // (disc_programs: disc_found, for another thread to read)
     std::atomic<bool> disc_reading{};
     u64 disc_found{}, disc_queued{};
     [[nodiscard]] bool takes_console_programs() const { return pack && open_states; }
