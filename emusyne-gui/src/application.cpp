@@ -10134,35 +10134,37 @@ void imgui_emusyne_app::render_settings_page_general()
             ImGui::SameLine();
             ImGui::TextDisabled("(%s)", key.display_name().c_str());
         }
-        int numbers = console_ui::perf_numbers(*this), graph = console_ui::perf_graph(*this);
-        ImGui::AlignTextToFramePadding();
-        ImGui::Text("Performance numbers");
-        ImGui::SameLine(180);
-        ImGui::SetNextItemWidth(330);
-        if (ImGui::Combo("##perf_numbers", &numbers, "Off\0FPS\0FPS and CPU\0Everything\0"))
-            settings.set<setting::perf_numbers>(numbers);
-        ImGui::AlignTextToFramePadding();
-        ImGui::Text("Frame-time graph");
-        ImGui::SameLine(180);
-        ImGui::SetNextItemWidth(330);
-        if (ImGui::Combo("##perf_graph", &graph, "Off\0Displayed frames\0Displayed frames, lows\0Produced frames, lows\0"))
-            settings.set<setting::perf_graph>(graph);
-        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
-            ImGui::SetTooltip("Frame times over the last 4 seconds, with lines at the machine's full and half speed "
-                              "(16.7 and 33.4 ms at 59.94 Hz, 20 and 40 ms at 50 Hz). Displayed frames: when the display showed each new frame, so "
-                              "it keeps to the display's refresh, or follows each frame on a VRR display. Produced frames: "
-                              "when each new frame came from the machine. With lows: the average, 1%% and 0.1%% lows and "
-                              "the worst frame.");
-        int average = console_ui::perf_average(*this);
-        ImGui::AlignTextToFramePadding();
-        ImGui::Text("Frame rate average");
-        ImGui::SameLine(180);
-        ImGui::SetNextItemWidth(330);
-        if (ImGui::Combo("##perf_average", &average, "1/15 second\0" "1/2 second\0" "1 second\0" "10 seconds\0"))
-            settings.set<setting::perf_average>(average);
-        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
-            ImGui::SetTooltip("How long the frame rate is averaged over. Longer is steadier; shorter follows a change "
-                              "sooner. It starts over when fast-forward ends or the timing or frame limit changes.");
+        if (shown) { // what it shows, asked only while it is on
+            int numbers = console_ui::perf_numbers(*this), graph = console_ui::perf_graph(*this);
+            ImGui::AlignTextToFramePadding();
+            ImGui::Text("Performance numbers");
+            ImGui::SameLine(180);
+            ImGui::SetNextItemWidth(330);
+            if (ImGui::Combo("##perf_numbers", &numbers, "Off\0FPS\0FPS and CPU\0Everything\0"))
+                settings.set<setting::perf_numbers>(numbers);
+            ImGui::AlignTextToFramePadding();
+            ImGui::Text("Frame-time graph");
+            ImGui::SameLine(180);
+            ImGui::SetNextItemWidth(330);
+            if (ImGui::Combo("##perf_graph", &graph, "Off\0Displayed frames\0Displayed frames, lows\0Produced frames, lows\0"))
+                settings.set<setting::perf_graph>(graph);
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+                ImGui::SetTooltip("Frame times over the last 4 seconds, with lines at the machine's full and half speed "
+                                  "(16.7 and 33.4 ms at 59.94 Hz, 20 and 40 ms at 50 Hz). Displayed frames: when the display showed each new frame, so "
+                                  "it keeps to the display's refresh, or follows each frame on a VRR display. Produced frames: "
+                                  "when each new frame came from the machine. With lows: the average, 1%% and 0.1%% lows and "
+                                  "the worst frame.");
+            int average = console_ui::perf_average(*this);
+            ImGui::AlignTextToFramePadding();
+            ImGui::Text("Frame rate average");
+            ImGui::SameLine(180);
+            ImGui::SetNextItemWidth(330);
+            if (ImGui::Combo("##perf_average", &average, "1/15 second\0" "1/2 second\0" "1 second\0" "10 seconds\0"))
+                settings.set<setting::perf_average>(average);
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+                ImGui::SetTooltip("How long the frame rate is averaged over. Longer is steadier; shorter follows a change "
+                                  "sooner. It starts over when fast-forward ends or the timing or frame limit changes.");
+        }
     }
 
     ImGui::Spacing();
@@ -19237,6 +19239,8 @@ void imgui_emusyne_app::render_app_notice()
     ImGui::PushTextWrapPos(ImGui::GetFontSize() * 32.0f);
     ImGui::TextUnformatted(notice.text.c_str());
     ImGui::PopTextWrapPos();
+    if (notice.progress >= 0.0f) ImGui::ProgressBar(std::min(notice.progress, 1.0f), ImVec2(ImGui::GetFontSize() * 24.0f, 0));
+    if (!notice.progress_text.empty()) ImGui::TextDisabled("%s", notice.progress_text.c_str());
     ImGui::Spacing();
     // The buttons are alike, as wide as the widest answer.
     float width = ImGui::GetFontSize() * 7.0f;

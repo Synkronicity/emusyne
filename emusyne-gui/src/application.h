@@ -351,6 +351,8 @@ struct imgui_emusyne_app {
         std::string title, text;
         std::vector<std::string> answers;   // its buttons, in order; B, Esc or closing picks the last
         std::function<void(int)> answered;  // given the button picked, once; may be empty (a notice)
+        float progress{-1.0f};              // of what it waits for, 0 to 1, as a bar under the text; below 0: no bar
+        std::string progress_text;          // how far that is, in words
     };
     std::deque<app_notice> app_notices;
     void show_app_notice(std::string title, std::string text, std::vector<std::string> answers = {"OK"},

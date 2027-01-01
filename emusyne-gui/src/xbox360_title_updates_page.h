@@ -52,6 +52,7 @@ struct xbox360_title_updates_page {
     std::string downloading;      // the update downloading (its number), for the window
     std::string download_partial; // the file it downloads into, whose size is the progress
     u64 download_bytes{};         // what the listing says it holds
+    [[nodiscard]] u64 download_have(); // what has come of it
     std::vector<u8> downloaded;   // the package once fetched, for the window to take
     std::string downloaded_name;
     bool use_when_done{};

@@ -159,6 +159,17 @@ void imgui_emusyne_app::poll_x360_update() {
                         });
         return;
     }
+    if (x360_update_step == x360_update_steps::downloading && busy) {
+        // How far it is, by what the listing says it holds.
+        const u64 have = page.download_have(), of = page.download_bytes;
+        for (app_notice &n : app_notices) {
+            if (n.title != looking_title || !x360_update_waiting_notice) continue;
+            n.progress = of ? static_cast<float>(static_cast<f64>(have) / static_cast<f64>(of)) : -1.0f;
+            n.progress_text = !have ? std::string("Waiting for XboxUnity…")
+                                    : xbox360_drive_page::size_text(have) + (of ? " of " + xbox360_drive_page::size_text(std::max(have, of)) : "");
+        }
+        return;
+    }
     if (x360_update_step == x360_update_steps::downloading && !busy) {
         const bool came = job == page_t::JS_done;
         page.collect(*this); // into the library and chosen; it goes on the drive as the game starts

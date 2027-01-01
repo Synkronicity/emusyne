@@ -1558,7 +1558,7 @@ void console_ui::render_surround_question(imgui_emusyne_app &app) {
 
 int console_ui::notice_panel_frame(imgui_emusyne_app &app, notice_panel &panel, bool open, const char *title,
                                    const std::string &body, const std::vector<std::string> &answers,
-                                   const char *back) {
+                                   const char *back, float progress, const std::string &progress_text) {
     if (!open) {
         // Closed, or the full GUI's window has it: the game plays again as it was. One that kept running
         // (online) waits all the same for the buttons that answered to come up before it sees the pads again.
@@ -1599,6 +1599,16 @@ int console_ui::notice_panel_frame(imgui_emusyne_app &app, notice_panel &panel, 
     text(dl, 19 * s, {x, y}, COL_DIM, body.c_str(), wrap);
     y += text_size(19 * s, body.c_str(), wrap).y + 18 * s;
     const ImU32 accent = scaled(family_color("xbox"), 1.0f);
+    if (progress >= 0.0f) {
+        const float bar_h = 12 * s;
+        dl->AddRectFilled({x, y}, {x + wrap, y + bar_h}, rgba(58, 65, 82), bar_h * 0.5f);
+        if (const float done = wrap * std::min(progress, 1.0f); done >= bar_h) dl->AddRectFilled({x, y}, {x + done, y + bar_h}, accent, bar_h * 0.5f);
+        y += bar_h + 10 * s;
+    }
+    if (!progress_text.empty()) {
+        text(dl, 18 * s, {x, y}, COL_DIM, progress_text.c_str(), wrap);
+        y += text_size(18 * s, progress_text.c_str(), wrap).y + 18 * s;
+    }
     const ImVec2 mouse = ImGui::GetIO().MousePos;
     const bool click = !first && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
     bool chosen = !first && nav.accept;
@@ -1671,7 +1681,7 @@ void console_ui::render_app_notice(imgui_emusyne_app &app) {
     static const imgui_emusyne_app::app_notice none{};
     const imgui_emusyne_app::app_notice &n = open ? app.app_notices.front() : none;
     const int chosen = notice_panel_frame(app, app_notice_panel, open, n.title.c_str(), n.text, n.answers,
-                                          n.answers.size() > 1 ? n.answers.back().c_str() : "Close");
+                                          n.answers.size() > 1 ? n.answers.back().c_str() : "Close", n.progress, n.progress_text);
     if (chosen < 0) return;
     app_notice_panel.shown = false; // the next one, if any, starts as its own (the game stays paused for it)
     app.answer_app_notice(chosen);
@@ -5918,9 +5928,11 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     items.push_back({fullscreen, "Fullscreen"});
     items.push_back({full_gui, "Full GUI"});
     items.push_back({stats, "Performance overlay"});
-    items.push_back({stats_numbers, "Performance numbers"});
-    items.push_back({stats_graph, "Frame-time graph"});
-    items.push_back({stats_average, "Frame rate average"});
+    if (perf_overlay_shown(app)) { // what it shows, asked only while it is on
+        items.push_back({stats_numbers, "Performance numbers"});
+        items.push_back({stats_graph, "Frame-time graph"});
+        items.push_back({stats_average, "Frame rate average"});
+    }
     items.push_back({keep_running, "Keep running with menus open"});
     std::vector<jsm_core_option> *live_options = app.fsys->sys ? &app.fsys->sys->options : nullptr;
     for (const std::string &key : quick_options(app)) {

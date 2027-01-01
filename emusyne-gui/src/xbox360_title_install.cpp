@@ -70,20 +70,16 @@ void imgui_emusyne_app::poll_x360_title_install() {
     std::string what, detail;
     float part = -1;
     xbox360_drives.progress(what, detail, part);
-    char percent[16];
-    std::snprintf(percent, sizeof percent, "%d%%", part > 0 ? static_cast<int>(part * 100.0f) : 0);
-    const std::string text = "The Xbox 360 starts this game from its hard drive, so it goes there first. Only this once.\n\n" +
-                             std::string(percent) + "  ·  " + detail;
     if (!x360_title_notice) {
         x360_title_notice = true;
         x360_title_notice_title = what;
-        show_app_notice(what, text, {"Cancel"}, [this](int) {
-            x360_title_notice = false;
-            x360_title_off = true;
-            xbox360_drives.cancel.store(true);
-        });
-        return;
+        show_app_notice(what, "The Xbox 360 starts this game from its hard drive, so it goes there first. Only this once.", {"Cancel"},
+                        [this](int) {
+                            x360_title_notice = false;
+                            x360_title_off = true;
+                            xbox360_drives.cancel.store(true);
+                        });
     }
     for (app_notice &n : app_notices)
-        if (n.title == x360_title_notice_title) n.text = text;
+        if (n.title == x360_title_notice_title) n.progress = std::max(part, 0.0f), n.progress_text = detail;
 }

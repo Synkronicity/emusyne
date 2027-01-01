@@ -419,6 +419,17 @@ void xbox360_title_updates_page::collect(imgui_emusyne_app &app) {
     sync(app, kept.info.title_id);
 }
 
+u64 xbox360_title_updates_page::download_have() {
+    std::string partial;
+    {
+        std::lock_guard lock(results);
+        partial = download_partial;
+    }
+    std::error_code ec;
+    const u64 have = std::filesystem::file_size(partial, ec);
+    return ec ? 0 : have;
+}
+
 std::vector<xbox360_title_updates_page::game_row> xbox360_title_updates_page::game_rows(imgui_emusyne_app &app) {
     std::vector<game_row> rows;
     const auto add = [&](game_row::kind_t kind, std::string label, std::string value = {}, bool on = false) -> game_row & {
@@ -446,13 +457,12 @@ std::vector<xbox360_title_updates_page::game_row> xbox360_title_updates_page::ga
         add(game_row::note, "Asking XboxUnity…");
         add(game_row::stop, "Stop");
     } else if (state == JS_downloading) {
-        std::error_code ec;
-        std::string partial, what;
+        const u64 have = download_have();
+        std::string what;
         {
             std::lock_guard lock(results);
-            partial = download_partial, what = downloading;
+            what = downloading;
         }
-        const u64 have = std::filesystem::exists(partial, ec) ? std::filesystem::file_size(partial, ec) : 0;
         add(game_row::note, "Downloading " + what + ": " + size_text(have) + (download_bytes ? " of " + size_text(download_bytes) : ""));
         add(game_row::stop, "Stop the download");
     } else {
