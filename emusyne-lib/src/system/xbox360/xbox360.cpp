@@ -2599,6 +2599,7 @@ void core::run_free(u64 budget) {
     }
     PPC::core &c0 = threads[0];
     tls_cpu = &c0;
+    frame_running.store(true, std::memory_order_release); // (the clock's limit past a frame's end is off: CLOCK_PAST)
     const u64 end = run_to ? run_to : machine_cycles + budget;
     static const bool debug = test_env("XBOX360_FREE_DEBUG") != nullptr;
     bool ok = true;
@@ -2677,6 +2678,8 @@ void core::run_free(u64 budget) {
         if (debug) free_debug(end);
     }
     tls_cpu = nullptr;
+    if (real_time) frame_left.store(std::max(std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire), rt_machine_at(host_clock.counter())), std::memory_order_release);
+    frame_running.store(false, std::memory_order_release);
     if (const u64 clock = rt_machine_at(host_clock.counter()); clock > machine_cycles)
         perf_late_cycles.store(clock - machine_cycles, std::memory_order_relaxed);
     else perf_late_cycles.store(0, std::memory_order_relaxed);
@@ -3288,6 +3291,27 @@ void core::run_cpu(u64 budget) {
         run_free(budget);
         rt_suspend_counter = host_clock.counter();
         rt_suspended = true;
+        // XBOX360_TEST_PAUSE=frame,ms,lock ms (a test switch): after that frame a pause as a frontend makes one (pause(), its
+        // thread away for `ms`, play()), with the machine's lock held from its start for `lock ms` and the timeline's thread
+        // rung into it, as when an inspector reads memory while the machine is paused: no display event may go out in it, and
+        // the vertical blanks must come again at once after it.
+        if (static const char *test = test_env("XBOX360_TEST_PAUSE"); test) {
+            static const u64 at = std::strtoull(test, nullptr, 0), ms = std::strchr(test, ',') ? std::strtoull(std::strchr(test, ',') + 1, nullptr, 0) : 0,
+                             lock_ms = std::strrchr(test, ',') != std::strchr(test, ',') ? std::strtoull(std::strrchr(test, ',') + 1, nullptr, 0) : 0;
+            static bool done = false;
+            if (!done && frames >= at && !stopped_thread()) {
+                done = true;
+                pause();
+                const u64 from = host_clock.counter(), hz = host_clock.counter_hz;
+                {
+                    const machine_guard held(*this);
+                    free_wake(DEVICE);
+                    while (host_clock.counter() - from < hz * lock_ms / 1000) emu_cpu_relax();
+                }
+                while (host_clock.counter() - from < hz * ms / 1000) emu_cpu_relax();
+                play();
+            }
+        }
         if (PPC::core *c = stopped_thread(); c && !stop_reported) {
             running = c;
             report_stop();
@@ -3898,7 +3922,13 @@ bool core::device_timeline_step(u64 &until) {
     blank_trail_now.on = blank_trail;
     free_where[DEVICE].store(4, std::memory_order_relaxed);
     const u64 frame_end = free_end.load(std::memory_order_acquire);
-    const u64 end = clock_runs_on && !free_hold.load(std::memory_order_acquire) ? frame_end + CLOCK_PAST : frame_end;
+    // The clock runs on past the frame's end: without a limit while thread 0's host is in the frame (whatever holds it
+    // there), CLOCK_PAST from where it left once it is out (a frontend that has stopped without a pause).
+    // XBOX360_CLOCK_PAST_FRAME=1 (a test switch): from the frame's end whoever is where, as before.
+    static const bool by_frame = test_env("XBOX360_CLOCK_PAST_FRAME") != nullptr;
+    const u64 past = by_frame ? frame_end + CLOCK_PAST
+                   : frame_running.load(std::memory_order_acquire) ? ~0ull : std::max(frame_end, frame_left.load(std::memory_order_acquire)) + CLOCK_PAST;
+    const u64 end = clock_runs_on && !free_hold.load(std::memory_order_acquire) ? past : frame_end;
     const u64 began = machine_cycles;
     bool ok = true;
     u64 event;
@@ -3913,12 +3943,16 @@ bool core::device_timeline_step(u64 &until) {
         bool ahead_ok = gpu_thread && real_time && ahead_on;
         if (blank_trail) blank_trail_now.ahead_seen = blank_trail_now.ahead_done = 0;
         const machine_guard guard(*this, [&] {
-            // Not in a pause past the frame's end: the host's clock goes on through a pause, and an event sent ahead then is an
-            // interrupt raised into a held machine and a display's time the machine has to catch up with after it, no vertical
-            // blank for as long as the wait was. In play there is no limit here, not the clock's either (CLOCK_PAST): a ring
-            // run that holds the lock for 650 ms at a console's start is where these events must go out at their time.
+            // Only what this thread's own loop below would send, up to `end`: in a pause nothing past the frame's end (the
+            // host's clock goes on through a pause, and an event sent ahead then is an interrupt raised into a held machine and
+            // a display's time the machine has to catch up with after it: no vertical blank for as long as the wait was); with
+            // the frontend away without a pause, CLOCK_PAST from where it left. In play `end` has no limit while thread 0's
+            // host is in a frame: a ring run that holds the lock for 650 ms at a console's start is where these events must
+            // go out at their time.
+            // (XBOX360_BLANKS_AHEAD=2, a test switch: without that bound, as 09c7a308b had it, for XBOX360_TEST_PAUSE.)
             const u64 due = xenos_gpu.display_due.load(std::memory_order_relaxed);
-            if (ahead_ok && (due <= frame_end || !free_hold.load(std::memory_order_acquire)) && rt_machine_at(host_clock.counter()) >= due) {
+            static const bool unbound = test_env("XBOX360_BLANKS_AHEAD") && test_env("XBOX360_BLANKS_AHEAD")[0] == '2';
+            if (ahead_ok && (due <= end || unbound) && rt_machine_at(host_clock.counter()) >= due) {
                 if (blank_trail && !blank_trail_now.ahead_seen)
                     blank_trail_now.ahead_seen = host_clock.counter(), blank_trail_now.ahead_due = xenos_gpu.display_due.load(std::memory_order_relaxed),
                     blank_trail_now.ahead_blanks = xenos_gpu.vblanks;
