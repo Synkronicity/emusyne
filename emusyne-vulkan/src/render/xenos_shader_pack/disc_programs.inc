@@ -10,10 +10,10 @@ void xenos_renderer::console_programs(std::vector<X::found_program> &&found) {
     build_open_ahead();
 }
 
-void xenos_renderer::programs_on_disc(std::vector<X::found_program> &&found, bool last) {
+void xenos_renderer::programs_on_disc(std::vector<X::found_program> &&found, bool last, bool flash) {
     if (!takes_disc_programs()) return disc_read(0, 0, true);
     disc_found += found.size();
-    disc_programs.store(disc_found, std::memory_order_relaxed);
+    if (!flash) disc_programs.fetch_add(found.size(), std::memory_order_relaxed);
     // (A pixel program's pipeline needs a vertex program: AMD's Windows driver keeps each program's code by itself, so any does.)
     if (general_first && !open_states && !open_layouts) // (with open layouts each is a form, from programs_found: warm_ahead)
         for (const X::found_program &p : found)

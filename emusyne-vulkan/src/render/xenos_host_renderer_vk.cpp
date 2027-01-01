@@ -430,7 +430,7 @@ void xenos_host_renderer::program_watch::look_at_disc(X::core &cp, xenos_host_re
         if (cp.flash_programs)
             if (auto some = std::make_shared<std::vector<X::found_program>>(cp.flash_programs()); !some->empty()) {
                 programs += some->size();
-                host.run_aside([some](xenos_renderer &r) { r.programs_on_disc(std::move(*some), false); });
+                host.run_aside([some](xenos_renderer &r) { r.programs_on_disc(std::move(*some), false, true); });
             }
         // XBOX360_DISC_STREAMS=0 (a test's): the disc as it is alone.
         static const bool in_streams = !(test_env("XBOX360_DISC_STREAMS") && test_env("XBOX360_DISC_STREAMS")[0] == '0');
