@@ -78,8 +78,9 @@ bool ui_script::load(const char *path) {
     return true;
 }
 
-void ui_script::attach_pad() {
+bool ui_script::attach_pad() {
     wants_pad = false;
+    SDL_Joystick *pad = nullptr;
     SDL_VirtualJoystickDesc desc;
     SDL_INIT_INTERFACE(&desc);
     desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
@@ -93,31 +94,48 @@ void ui_script::attach_pad() {
     if (const SDL_JoystickID id = SDL_AttachVirtualJoystick(&desc)) pad = SDL_OpenJoystick(id);
     if (!pad) {
         std::fprintf(stderr, "[ui-script] no pad of its own: %s\n", SDL_GetError());
-        return;
+        return false;
     }
     for (const SDL_GamepadAxis trigger : {SDL_GAMEPAD_AXIS_LEFT_TRIGGER, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER})
         SDL_SetJoystickVirtualAxis(pad, trigger, SDL_JOYSTICK_AXIS_MIN);
+    pads.push_back(pad);
+    return true;
 }
 
-// SDL's names ("back", "leftshoulder", "lefttrigger"), joined by '+': held together for `frames`.
-bool ui_script::hold_buttons(const std::string &names, i32 frames) {
-    std::istringstream list(names);
+void ui_script::take_pads_out() {
+    buttons.clear();
+    for (SDL_Joystick *pad : pads) {
+        const SDL_JoystickID id = SDL_GetJoystickID(pad);
+        SDL_CloseJoystick(pad);
+        SDL_DetachVirtualJoystick(id);
+    }
+    pads.clear();
+}
+
+// SDL's names ("back", "leftshoulder", "lefttrigger"), joined by '+': held together for `frames`. With "@N", on the script's Nth
+// controller, else on its first.
+bool ui_script::hold_buttons(const std::string &names_and_pad, i32 frames) {
+    const size_t at = names_and_pad.find('@');
+    const i32 number = at == std::string::npos ? 1 : std::atoi(names_and_pad.c_str() + at + 1);
+    if (number < 1 || number > static_cast<i32>(pads.size())) return false;
+    SDL_Joystick *const pad = pads[static_cast<size_t>(number - 1)];
+    std::istringstream list(names_and_pad.substr(0, at));
     for (std::string name; std::getline(list, name, '+');) {
         const i32 button = SDL_GetGamepadButtonFromString(name.c_str()), axis = SDL_GetGamepadAxisFromString(name.c_str());
-        if (!pad || (button < 0 && axis < 0)) return false;
+        if (button < 0 && axis < 0) return false;
         if (button >= 0) SDL_SetJoystickVirtualButton(pad, button, true);
         else SDL_SetJoystickVirtualAxis(pad, axis, SDL_JOYSTICK_AXIS_MAX);
-        buttons.push_back({button, button >= 0 ? -1 : axis, frames});
+        buttons.push_back({pad, button, button >= 0 ? -1 : axis, frames});
     }
     return true;
 }
 
 void ui_script::step(ImGuiIO &io, console_ui &console, bool &quit) {
-    if (wants_pad) attach_pad();
+    if (wants_pad && pads.empty()) attach_pad();
     for (held_button &b : buttons) {
         if (--b.frames > 0) continue;
-        if (b.button >= 0) SDL_SetJoystickVirtualButton(pad, b.button, false);
-        else SDL_SetJoystickVirtualAxis(pad, b.axis, b.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER || b.axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER
+        if (b.button >= 0) SDL_SetJoystickVirtualButton(b.pad, b.button, false);
+        else SDL_SetJoystickVirtualAxis(b.pad, b.axis, b.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER || b.axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER
                                                          ? SDL_JOYSTICK_AXIS_MIN : 0); // (a trigger's rest, a stick's)
     }
     std::erase_if(buttons, [](const held_button &b) { return b.frames <= 0; });
@@ -212,22 +230,22 @@ void ui_script::step(ImGuiIO &io, console_ui &console, bool &quit) {
         if (words >> dy) io.AddMouseWheelEvent(0.0f, dy);
         else bad();
     } else if (verb == "button") {
-        // button NAME[+NAME...] [frames]: on the script's own controller, for the program to read as any other.
+        // button NAME[+NAME...][@PAD] [frames]: on a controller of the script's own, for the program to read as any other.
         std::string names;
         i32 frames = 1;
         words >> names;
         if (!(words >> frames)) frames = 1;
         if (!hold_buttons(names, frames)) bad();
     } else if (verb == "unplug" || verb == "plug") {
-        // The script's own controller, taken out and put back.
-        if ((verb == "plug") == (pad != nullptr)) bad();
-        else if (pad) {
-            const SDL_JoystickID id = SDL_GetJoystickID(pad);
-            SDL_CloseJoystick(pad);
-            pad = nullptr;
-            buttons.clear();
-            SDL_DetachVirtualJoystick(id);
-        } else attach_pad();
+        // The script's own controllers, taken out and one put back.
+        if ((verb == "plug") != pads.empty()) bad();
+        else if (pads.empty()) attach_pad();
+        else take_pads_out();
+    } else if (verb == "pads") {
+        // pads N: that many controllers of the script's own.
+        i32 wanted = 0;
+        if (!(words >> wanted) || wanted < 1 || wanted > 8) bad();
+        else while (static_cast<i32>(pads.size()) < wanted && attach_pad()) {}
     } else if (verb == "pad") {
         std::string button;
         words >> button;
