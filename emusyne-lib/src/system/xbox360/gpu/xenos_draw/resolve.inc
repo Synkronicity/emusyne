@@ -219,12 +219,15 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
                 return fail(why, why_size, "a raw resolve of a 16:16 target into another format", info);
             report_unmodelled("xenos draw", "a 16:16 target's resolve: from the renderer's floats, converted on the GPU or CPU", info);
         } else if (wide_source) {
-            // Also into 8:8:8:8 (6, Fable II's), 10:11:11 and 11:11:10 (16, 17, unsigned normalised:
-            // BioShock 2's), and 16:16:16:16 as integers (number 2 unsigned, 3 signed: Far Cry 3's).
-            if (!((dest_format == 26 && number <= 3) || (dest_format == 32 && number == 7) ||
-                  ((dest_format == 7 || dest_format == 6 || dest_format == 16 || dest_format == 17) && number == 0)))
-                return fail(why, why_size, "a 16:16:16:16 or 2:10:10:10 float target resolved into a format other than 16:16:16:16 "
-                                           "(normalised, integer or float), 2:10:10:10, 8:8:8:8, 10:11:11 or 11:11:10 unsigned", info);
+            // Also into 8:8:8:8 (6, Fable II's), 10:11:11 and 11:11:10 (16, 17: BioShock 2's), and into 16:16 or 16 (25, 24)
+            // and their floats (31, 30), its first two components or its first. As each number type: unsigned or signed
+            // normalised, or (2, 3) integers, what a value is times 2^bias (Far Cry 3's 16:16:16:16; State of Decay's
+            // 2:10:10:10 times 1024, where the machine had stopped as its world was first drawn).
+            const bool floats = dest_format == 32 || dest_format == 31 || dest_format == 30;
+            const bool numbers = dest_format == 26 || dest_format == 25 || dest_format == 24 || dest_format == 7 || dest_format == 6 ||
+                                 dest_format == 16 || dest_format == 17;
+            if (!((floats && number == 7) || (numbers && number <= 3)))
+                return fail(why, why_size, "a 16:16:16:16 or 2:10:10:10 float target resolved into another format", info);
             // Red and blue swapped (bit 24, Halo 3's 2:10:10:10 into 2:10:10:10): as the renderer converts.
             if ((info >> 24) & 1)
                 report_unmodelled("xenos draw", "a 16:16:16:16 or 2:10:10:10 resolve swapping red and blue: red and blue exchanged before "

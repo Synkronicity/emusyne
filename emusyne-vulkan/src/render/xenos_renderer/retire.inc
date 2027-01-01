@@ -219,21 +219,25 @@ void xenos_renderer::retire(in_flight &slot) {
                 }
             };
             u8 *const base = out;
+            // A component into a field of so many bits by the number type (xenos_resolve.comp's field).
+            const auto field = [&](float v, u32 bits) -> u32 {
+                const u32 mask = (1u << bits) - 1;
+                const float c = std::isnan(v) ? 0.0f : v, most = static_cast<float>(mask), half_most = static_cast<float>(mask >> 1);
+                if (number == 0) return static_cast<u32>(std::nearbyint(std::clamp(c, 0.0f, 1.0f) * most));
+                if (number == 2) return static_cast<u32>(std::nearbyint(std::clamp(c, 0.0f, most)));
+                return static_cast<u32>(static_cast<i32>(std::nearbyint(number == 1 ? std::clamp(c, -1.0f, 1.0f) * half_most : std::clamp(c, -half_most - 1.0f, half_most)))) & mask;
+            };
             if (format == 6 || format == 16 || format == 17) {
-                // 8:8:8:8, 10:11:11 or 11:11:10 unsigned normalised: one word a texel, x from bit 0 up
-                // (10:11:11 x and y 11 bits, z 10; 11:11:10 x 10, y and z 11).
-                const auto unorm = [&](float v, float steps) {
-                    return static_cast<u32>(std::nearbyint(std::clamp(std::isnan(v) ? 0.0f : v, 0.0f, 1.0f) * steps));
-                };
+                // 8:8:8:8, 10:11:11 or 11:11:10: one word a texel, x from bit 0 up (10:11:11 x and y 11 bits, z 10; 11:11:10
+                // x 10, y and z 11).
                 for (u32 y = 0; y < r.rect_h; ++y)
                     for (u32 x = 0; x < r.rect_w; ++x) {
                         const size_t i = size_t{y} * r.rect_w + x;
                         const size_t at = 4 * size_t{X::tiled_offset_2d(r.rect_x + x, r.rect_y + y, r.pitch, 2)};
                         if (at + 4 > size_t{r.extent}) continue;
-                        const u32 word = format == 6 ? unorm(value(i, 0), 255.0f) | unorm(value(i, 1), 255.0f) << 8 |
-                                                           unorm(value(i, 2), 255.0f) << 16 | unorm(value(i, 3), 255.0f) << 24
-                                       : format == 16 ? unorm(value(i, 0), 2047.0f) | unorm(value(i, 1), 2047.0f) << 11 | unorm(value(i, 2), 1023.0f) << 22
-                                                      : unorm(value(i, 0), 1023.0f) | unorm(value(i, 1), 2047.0f) << 10 | unorm(value(i, 2), 2047.0f) << 21;
+                        const u32 word = format == 6 ? field(value(i, 0), 8) | field(value(i, 1), 8) << 8 | field(value(i, 2), 8) << 16 | field(value(i, 3), 8) << 24
+                                       : format == 16 ? field(value(i, 0), 11) | field(value(i, 1), 11) << 11 | field(value(i, 2), 10) << 22
+                                                      : field(value(i, 0), 10) | field(value(i, 1), 11) << 10 | field(value(i, 2), 11) << 21;
                         const u32 out_word = swapped(word);
                         std::memcpy(base + at, &out_word, 4);
                     }
@@ -262,21 +266,16 @@ void xenos_renderer::retire(in_flight &slot) {
                         std::memcpy(base + at, &word, 4);
                     }
             } else if (format == 7) {
-                // 2:10:10:10, unsigned normalised: red bits 0-9, green 10-19, blue 20-29, alpha 30-31;
-                // one 32-bit word a pixel at its tiled place (a 10:10:10:2 target's own word where no
-                // bias scales it).
-                const auto unorm = [&](float v, float steps) {
-                    return static_cast<u32>(std::nearbyint(std::clamp(std::isnan(v) ? 0.0f : v, 0.0f, 1.0f) * steps));
-                };
-                const bool as_is = r.packed10 && scale == 1.0f && !swap_rb;
+                // 2:10:10:10: red bits 0-9, green 10-19, blue 20-29, alpha 30-31; one 32-bit word a pixel at its tiled
+                // place (a 10:10:10:2 target's own word where no bias scales it and its numbers stay unsigned normalised).
+                const bool as_is = r.packed10 && scale == 1.0f && !swap_rb && !number;
                 for (u32 y = 0; y < r.rect_h; ++y)
                     for (u32 x = 0; x < r.rect_w; ++x) {
                         const size_t i = size_t{y} * r.rect_w + x;
                         const size_t at = 4 * size_t{X::tiled_offset_2d(r.rect_x + x, r.rect_y + y, r.pitch, 2)};
                         if (at + 4 > size_t{r.extent}) continue;
                         const u32 word = swapped(as_is ? words[i]
-                                                       : unorm(value(i, 0), 1023.0f) | unorm(value(i, 1), 1023.0f) << 10 | unorm(value(i, 2), 1023.0f) << 20 |
-                                                             unorm(value(i, 3), 3.0f) << 30);
+                                                       : field(value(i, 0), 10) | field(value(i, 1), 10) << 10 | field(value(i, 2), 10) << 20 | field(value(i, 3), 2) << 30);
                         std::memcpy(base + at, &word, 4);
                     }
             } else
