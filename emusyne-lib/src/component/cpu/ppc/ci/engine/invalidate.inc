@@ -113,7 +113,7 @@ void engine::mapping_gone(u32 first, u32 count) {
         const auto traces_there = runs_into.find(page);
         if (traces_there == runs_into.end()) continue;
         for (const u64 key : traces_there->second)
-            if (auto it = blocks.find(key); it != blocks.end() && it->second->native) pages.push_back(it->second->physical >> 12);
+            if (auto it = blocks.find(key); it != blocks.end() && it->second->native) pages.push_back(it->second->physical >> 12), ++stats.mapping_traces;
         runs_into.erase(traces_there);
     }
     std::sort(pages.begin(), pages.end());

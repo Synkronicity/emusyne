@@ -275,7 +275,7 @@ struct counters : hot_counters {
     std::array<u64, 6> gone_pages{}, gone_blocks{};
     // Pages traces run on into whose mapping went or changed (mapping_gone), the pages of blocks invalidated for it, and those
     // found changed at a compile, no change told of.
-    u64 mappings_gone{}, mapping_pages{}, mappings_missed{};
+    u64 mappings_gone{}, mapping_traces{}, mapping_pages{}, mappings_missed{};
     // Free running's kicks that moved native code to the exit context.
     u64 exit_context_kicks{}, handed_exits{};
     // What ended chains (the budget exits' causes): kick_budget's and leave_soon's calls.
@@ -537,6 +537,13 @@ struct engine {
     void forget_returns();
     void mapping_gone(u32 first, u32 count);
     void mappings_gone();
+    // The tables blocks are found by, at the size of a large game's from the start. One that grows is made again with every
+    // entry of it put in anew, by the thread that builds the block over its limit and with the engine's lock held: 2.5 ms at
+    // 100,000 blocks (Hydro Thunder's menu), in which that thread looks at no timer and no other one can build.
+    void make_room() {
+        blocks.reserve(1u << 20);
+        by_page.reserve(1u << 15), page_generation.reserve(1u << 15), trace_cover.reserve(1u << 15), runs_into.reserve(1u << 15), far_exits.reserve(1u << 15);
+    }
     struct {
         u64 from{};
         u32 pages{}, first{}, told{};
