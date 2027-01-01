@@ -7,6 +7,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <utility>
 
 #include "helpers/aes128.h"
 #include "helpers/lzx.h"
@@ -95,6 +96,10 @@ static u32 flash_kernel_build(const std::vector<u8> &flash) {
 // alone. Remapped bad blocks are read in file order.
 bool core::load_firmware(std::span<const u8> nand_file, std::span<const u8> fuse_file, std::span<const u8> key) {
     firmware_ready = false;
+    {
+        const std::lock_guard held(executables_lock);
+        executables_kernel_made = false, executables_kernel.clear();
+    }
     jsm::no_crash_dump(); // the console's keys are in this process from here on
     if (key.size() != key_1bl.size()) {
         std::fprintf(stderr, "[xbox360] key_1bl.bin is %zu bytes, not 16\n", key.size());
@@ -415,12 +420,25 @@ file xex_image(std::span<const u8> x, const xex_head &h, const aes128::decryptor
     return lzx(static_cast<u32>(std::countr_zero(window))).unpack(packed, image) ? image : file{};
 }
 
+// One block of the cipher out of an executable's data, its `index`th, as xex_bytes chains them, with no copy of the data: for the
+// few bytes a key is judged by. (The caller: the block lies in the file.)
+void xex_block(std::span<const u8> x, const xex_head &h, const aes128::decryptor &key, size_t index, u8 *out) {
+    const u8 *const in = &x[h.data + 16 * index];
+    key.block(in, out);
+    if (!index) return;
+    const u8 *const before = in - 16;
+    for (u32 i = 0; i < 16; ++i) out[i] ^= before[i];
+}
+
 // Whether `key` is the executable's: its image begins as a program's does (MZ, and PE where that says), or, in LZX, its first block
 // hashes to what the header holds for it.
 bool xex_opens(std::span<const u8> x, const xex_head &h, const aes128::decryptor &key) {
     if (h.packed != 2) {
-        const file head = xex_bytes(x, h, &key, h.data, 16);
-        if (head.size() != 16 || head[0] != 'M' || head[1] != 'Z') return false;
+        // (Nearly every key fails here, in one block of the cipher.)
+        if (size_t{h.data} + 16 > x.size()) return false;
+        u8 head[16];
+        xex_block(x, h, key, 0, head);
+        if (head[0] != 'M' || head[1] != 'Z') return false;
         const file more = xex_bytes(x, h, &key, h.data, 0x40);
         if (more.size() != 0x40) return false;
         const u32 pe = u32{more[0x3c]} | u32{more[0x3d]} << 8 | u32{more[0x3e]} << 16 | u32{more[0x3f]} << 24;
@@ -429,13 +447,49 @@ bool xex_opens(std::span<const u8> x, const xex_head &h, const aes128::decryptor
         return there.size() == 4 && !std::memcmp(there.data(), "PE\0\0", 4);
     }
     const u32 block = be32(&x[h.format + 12]);
-    if (block < 26 || block > (64u << 20)) return false;
-    // (Most keys fail here, in two blocks of the cipher: the next block's size, and the first frame's.)
-    const file head = xex_bytes(x, h, &key, h.data, 32);
-    if (head.size() != 32) return false;
-    if (const u32 next = be32(head.data()), frame = be16(&head[24]); (next && next < 24) || next > (64u << 20) || !frame || frame > 0x8800) return false;
+    if (block < 26 || block > (64u << 20) || size_t{h.data} + ((size_t{block} + 15) & ~size_t{15}) > x.size()) return false;
+    // Most keys fail in two blocks of the cipher: the next block's size, and the first frame's. The rest at the frames: they stand
+    // one behind the other up to a size of zero, and a wrong key's sizes run out of the block. (Without that, some 800 of a
+    // search's keys had the whole first block decrypted and hashed, 50 KB and more of it. Far Cry 3's 74 executables that no
+    // key of the flash's kernel opens: 0.55 to 1.07 s each before, 48 ms now.)
+    u8 head[32];
+    xex_block(x, h, key, 0, head), xex_block(x, h, key, 1, head + 16);
+    if (const u32 next = be32(head), frame = be16(&head[24]); (next && next < 24) || next > (64u << 20) || !frame || frame > 0x8800) return false;
+    for (size_t p = 24; p + 2 <= block;) {
+        u8 size[32];
+        xex_block(x, h, key, p / 16, size);
+        if (p % 16 == 15) xex_block(x, h, key, p / 16 + 1, size + 16);
+        const u32 frame = be16(&size[p % 16]);
+        if (!frame) break;
+        if (p + 2 + frame > block) return false;
+        p += 2 + frame;
+    }
     const file whole = xex_bytes(x, h, &key, h.data, block);
     return whole.size() == block && !std::memcmp(sha1::hash(whole).data(), &x[h.format + 16], 20);
+}
+
+// The places of `in` from `from` to `end` to try as a key, in the order they are tried: each word's, then each other byte's. Of
+// places that hold the same 16 bytes only the first (`seen`: the image's so far): a kernel is zeros and fill for a large part
+// (the first 256 KB of one: 74,179 different 16 bytes at its 262,129 places), and a file whose quick test the fill's bytes
+// pass had its first block decrypted and hashed for every place of the fill: 162 s for one small file of the dashboard update
+// that a game's disc carries (Batman: Arkham City's, on a Steam Deck).
+struct key_bytes {
+    u64 first, second;
+    bool operator==(const key_bytes &) const = default;
+};
+struct key_bytes_hash {
+    size_t operator()(const key_bytes &k) const { return static_cast<size_t>((k.first * 0x9e3779b97f4a7c15ull) ^ (k.second * 0xc2b2ae3d27d4eb4full) ^ (k.second >> 29)); }
+};
+using key_set = std::unordered_set<key_bytes, key_bytes_hash>;
+std::vector<u32> key_places(std::span<const u8> in, size_t from, size_t end, key_set &seen) {
+    std::vector<u32> places;
+    for (const size_t step : {size_t{4}, size_t{1}})
+        for (size_t at = from; at + 16 <= end; at += step) {
+            key_bytes k;
+            std::memcpy(&k, &in[at], 16);
+            if (seen.insert(k).second) places.push_back(static_cast<u32>(at));
+        }
+    return places;
 }
 } // namespace
 
@@ -464,8 +518,8 @@ std::vector<u8> core::executable_image(std::span<const u8> xex, std::span<const 
     for (const auto &known : executables_keys)
         if (const auto d = opened(known.data())) return xex_image(xex, *h, &*d);
     const auto start = std::chrono::steady_clock::now();
-    const auto tried = [&](std::span<const u8> in, size_t from, size_t end, size_t step) -> std::optional<aes128::decryptor> {
-        for (size_t at = from; at + 16 <= end; at += step)
+    const auto tried = [&](std::span<const u8> in, const std::vector<u32> &places) -> std::optional<aes128::decryptor> {
+        for (const u32 at : places)
             if (auto d = opened(&in[at])) {
                 std::copy_n(&in[at], 16, executables_keys.emplace_back().begin());
                 return d;
@@ -474,25 +528,42 @@ std::vector<u8> core::executable_image(std::span<const u8> xex, std::span<const 
     };
     std::optional<aes128::decryptor> d;
     const char *where = nullptr;
+    size_t searched = 0; // the different 16 bytes of the image the key was found in
     // The flash's kernel once for a file (by its own key's bytes). The hypervisor is its first 256 KB: there at each word and then
-    // at each byte; while no key is known, the rest likewise.
+    // at each byte; while no key is known, the rest likewise. The kernel and its places (key_places) are made once.
     u64 file_id = 0xcbf29ce484222325ull;
     for (u32 i = 0; i < 16; ++i) file_id = (file_id ^ own[i]) * 0x100000001b3ull;
     if (executables_tried.insert(file_id).second) {
-        file cpu_key(16);
-        for (u32 i = 0; i < 16; ++i) cpu_key[i] = static_cast<u8>(fuses[i < 8 ? 3 : 5] >> (56 - 8 * (i % 8)));
-        const file kernel = flash_kernel(nand, key_1bl, cpu_key);
-        const size_t hv = std::min<size_t>(kernel.size(), 0x40000);
+        if (!std::exchange(executables_kernel_made, true)) {
+            file cpu_key(16);
+            for (u32 i = 0; i < 16; ++i) cpu_key[i] = static_cast<u8>(fuses[i < 8 ? 3 : 5] >> (56 - 8 * (i % 8)));
+            executables_kernel = flash_kernel(nand, key_1bl, cpu_key);
+            key_set seen;
+            executables_places[0] = key_places(executables_kernel, 0, std::min<size_t>(executables_kernel.size(), 0x40000), seen);
+            executables_places[1].clear();
+        }
         const bool none = executables_keys.empty();
-        d = tried(kernel, 0, hv, 4);
-        if (!d) d = tried(kernel, 0, hv, 1);
-        if (!d && none) d = tried(kernel, hv, kernel.size(), 4);
-        if (!d && none) d = tried(kernel, hv, kernel.size(), 1);
+        d = tried(executables_kernel, executables_places[0]), searched = executables_places[0].size();
+        if (!d && none && executables_kernel.size() > 0x40000) {
+            if (key_set seen; executables_places[1].empty()) executables_places[1] = key_places(executables_kernel, 0x40000, executables_kernel.size(), seen);
+            d = tried(executables_kernel, executables_places[1]), searched += executables_places[1].size();
+        }
         if (d) where = "the kernel in its flash";
     }
     if (!d && !hypervisor.empty()) {
-        d = tried(hypervisor, 0, hypervisor.size(), 4);
-        if (!d) d = tried(hypervisor, 0, hypervisor.size(), 1);
+        // (The hypervisor in memory changes while the console starts: its places by what it holds.)
+        u64 holds = 0xcbf29ce484222325ull;
+        for (size_t i = 0; i + 8 <= hypervisor.size(); i += 8) {
+            u64 word;
+            std::memcpy(&word, &hypervisor[i], 8);
+            holds = (holds ^ word) * 0x100000001b3ull;
+        }
+        if (executables_running_places.empty() || holds != executables_running_holds) {
+            key_set seen;
+            executables_running_places = key_places(hypervisor, 0, hypervisor.size(), seen);
+            executables_running_holds = holds;
+        }
+        d = tried(hypervisor, executables_running_places), searched = executables_running_places.size();
         if (d) where = "its hypervisor in memory";
     }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
@@ -503,7 +574,7 @@ std::vector<u8> core::executable_image(std::span<const u8> xex, std::span<const 
                          h->packed == 2 ? "LZX" : h->packed ? "its bytes with zero runs left out" : "its bytes", h->bytes >> 10, ms);
         return {};
     }
-    std::fprintf(stderr, "[xbox360] executables are read with a key of the console's own, from %s (found in %.0f ms)\n", where, ms);
+    std::fprintf(stderr, "[xbox360] executables are read with a key of the console's own, from %s (found in %.0f ms, among the %zu different 16 bytes there)\n", where, ms, searched);
     return xex_image(xex, *h, &*d);
 }
 
