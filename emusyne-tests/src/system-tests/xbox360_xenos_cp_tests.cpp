@@ -269,6 +269,42 @@ int main() {
         cp.async_resolves = false;
     }
 
+    // A game whose pictures go straight into the buffer on screen: its waits do not pass with two of them still at the GPU, but for
+    // a while at most.
+    {
+        static u64 handed = 0, drawn = 0, clock = 1000;
+        const auto port_was = cp.port;
+        cp.renderer.flush = [](void *, XBOX360::XENOS::command_list &commands) { commands.clear(); return ++handed; };
+        cp.renderer.finished = [](void *, u64 job) { return job <= drawn; };
+        cp.port.gpu_clocks = [](void *) { return clock; };
+        handed = cp.jobs_handed(), drawn = handed;
+        cp.async_resolves = true;
+        constexpr u32 CALLED = 0x6200;
+        put(CALLED, 0);
+        u32 pictures = 0;
+        // Each: the picture, a job, then the wait for the swap's callback, which has been.
+        const auto picture = [&] {
+            cp.picture_recorded();
+            ring(type0(0x2325, 1)); ring(0x6000 | 2); ring(type3(0x5b, 1)); ring(0x15); // (a query's counts: the job)
+            ring(type3(0x3c, 5)); ring(0x13); ring(CALLED | 2); ring(0); ring(0xffffffffu); ring(0x10);
+            ring(type0(0x2005, 1)); ring(100 + ++pictures);
+            return mmio(cp, REG::CP_RB_WPTR, n);
+        };
+        const auto past = [&] { return cp.idle() && cp.file[0x2005] == 100 + pictures; };
+        check(picture() && past(), "a picture ahead of the GPU");
+        check(picture() && !past(), "the second's wait holds while the first is not drawn");
+        check(cp.retry(why, sizeof why) && !past(), "and still does");
+        ++drawn;
+        check(cp.retry(why, sizeof why) && past(), "until it is");
+        check(picture() && !past(), "the third's holds for the second");
+        clock += 30'000'000;
+        check(cp.retry(why, sizeof why) && past(), "but not for ever");
+        drawn = handed + 100; // a GPU faster than the display
+        check(picture() && past() && picture() && past() && picture() && past(), "none for a GPU that is done");
+        cp.async_resolves = false;
+        cp.port = port_was;
+    }
+
     // Constants loaded from memory an export has still to write: each is the export's once that has landed, but those a packet has
     // written since keep what it wrote, however it came: many words in place, or one register alone.
     {

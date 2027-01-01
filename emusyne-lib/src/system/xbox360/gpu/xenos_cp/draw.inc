@@ -1043,7 +1043,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
         if (c.copy && !c.memory.empty()) last_resolve = {c.memory[0].address, c.dest_extent};
         resolves_done.fetch_add(1, std::memory_order_relaxed);
         if ((c.reg(CTX::RB_COPY_DEST_BASE) & 0x1ffff000u) == front_address.load(std::memory_order_relaxed))
-            front_resolves.fetch_add(1, std::memory_order_relaxed);
+            picture_recorded();
     } else if (recorded) {
         draws_done.fetch_add(1, std::memory_order_relaxed);
     }

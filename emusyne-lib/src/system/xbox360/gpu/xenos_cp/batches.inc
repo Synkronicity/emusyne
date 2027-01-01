@@ -28,6 +28,30 @@ bool core::renderer_behind() const {
     return !renderer.recorded(renderer.context, handed_job) || (handed_job > 1 && !renderer.finished(renderer.context, handed_job - 1));
 }
 
+void core::picture_recorded() {
+    front_resolves.fetch_add(1, std::memory_order_relaxed);
+    std::shift_right(picture_jobs.begin(), picture_jobs.end(), 1);
+    picture_jobs[0] = handed_job + 1;
+    picture_new = true;
+}
+
+// For tests: XBOX360_PICTURES_AHEAD=n (2; 0: no limit): not past the n-th newest picture while it is not done.
+bool core::pictures_ahead() {
+    static const size_t most = [] {
+        const char *e = test_env("XBOX360_PICTURES_AHEAD");
+        return e ? std::min<size_t>(std::strtoul(e, nullptr, 0), 8) : size_t{2};
+    }();
+    if (!most || !picture_new || !prompt_interrupts() || !renderer.finished || !port.gpu_clocks) return false;
+    const u64 job = picture_jobs[most - 1], now = port.gpu_clocks(port.context);
+    if (job && job <= handed_job && !renderer.finished(renderer.context, job)) {
+        if (!pictures_hold_end) pictures_hold_end = now + PICTURES_HOLD_MOST;
+        if (now < pictures_hold_end) return true;
+    }
+    pictures_hold_end = 0;
+    picture_new = false;
+    return false;
+}
+
 // A fence's word after nothing in the batch being recorded but queries' results, while the renderer has work waiting: it need not
 // end the batch, which would only wait behind the others. (Saints Row: Gat out of Hell writes ~30 such words a picture among its
 // queries: ~36 batches a picture, each with its passes' ends.) XBOX360_HOLD_FENCES=0 (a test's): each ends its batch.

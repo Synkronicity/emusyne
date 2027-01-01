@@ -139,7 +139,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             } else if (!read_register(poll, v, why, why_size)) {
                 return false;
             }
-            const bool match = passes(v);
+            const bool match = passes(v) && !(opcode == WAIT_REG_MEM && pictures_ahead());
             v &= mask;
             if (opcode == WAIT_REG_MEM && draw_trace && tracing.load(std::memory_order_relaxed))
                 std::fprintf(stderr, "[xenos cp] %.3f ms WAIT_REG_MEM %s %08x = %08x (mask %08x, function %u, reference %08x): %s\n",
