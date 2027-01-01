@@ -1003,9 +1003,12 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
         return true;
     };
     // Copies from another MSAA mode can only be drawn: dropped (reported) where they cannot be.
-    const bool can_draw = recording_pool && (t.depth || (t.img.format != VK_FORMAT_R32_SFLOAT && t.img.format != VK_FORMAT_R32G32_SFLOAT)) &&
-                          (vk->sample_rate_shading || (!t.msaa && reinterpreted.empty()));
-    if ((!reinterpreted.empty() || !recoded.empty() || (!blits && total >= 8)) && can_draw && draw_copies()) {
+    // Into a target of 32-bit floats too, where nothing else can carry them (a copy keeps any bits, a shader's output may not keep a
+    // NaN's or a denormal's): Hydro Thunder Hurricane clears each of its shadow maps, such a target, as a 4x one of half the size.
+    // Left out (to 2027-01-01), each map kept the last one's shapes wherever nothing was drawn: palms' and huts' shadows on open water.
+    const bool floats = !t.depth && (t.img.format == VK_FORMAT_R32_SFLOAT || t.img.format == VK_FORMAT_R32G32_SFLOAT);
+    const bool can_draw = recording_pool && (vk->sample_rate_shading || (!t.msaa && reinterpreted.empty()));
+    if ((!reinterpreted.empty() || !recoded.empty() || (!blits && total >= 8 && !floats)) && can_draw && draw_copies()) {
         phase(PHASE_OTHER);
         return;
     }
@@ -1078,7 +1081,7 @@ bool xenos_renderer::snapshot_edram(const std::string &path, std::string &error)
         std::vector<std::pair<u64, u64>> twins;
         for (const u64 key : multisampled) {
             const target &u = targets.find(key)->second;
-            if (!vk->sample_rate_shading || (!u.depth && (u.img.format == VK_FORMAT_R32_SFLOAT || u.img.format == VK_FORMAT_R32G32_SFLOAT))) {
+            if (!vk->sample_rate_shading) {
                 report_unmodelled("xenos renderer", "a dump's seeds: a multisampled target this host cannot copy sample by sample (left out: its tiles start as zeros in the replay)");
                 ++not_twinned;
                 continue;

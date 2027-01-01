@@ -1077,7 +1077,8 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
             // copy's byte range (least-greatest).
             for (u32 slot = 0; slot < c.textures.size(); ++slot) {
                 if (c.texture_links[slot]) std::fprintf(stderr, "; t%u the picture of the resolve at %08x", slot, c.texture_links[slot] - 1);
-                if (c.textures[slot] < 0 && !c.texture_keys[slot]) continue;
+                if (c.texture_pending[slot]) std::fprintf(stderr, "; t%u decoded from a resolve's copy on the GPU", slot);
+                if (c.textures[slot] < 0 && !c.texture_keys[slot] && !c.texture_pending[slot] && !c.texture_links[slot]) continue;
                 const u32 *t = &c.fetch[6 * slot];
                 const u32 dim = (t[5] >> 9) & 3, sw = (t[3] >> 1) & 0xfff;
                 std::fprintf(stderr, "; t%u format %u dim %u %ux%u at %08x pitch %u%s signs %02x swizzle %o%o%o%o", slot, t[1] & 0x3f, dim,
