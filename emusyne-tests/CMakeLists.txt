@@ -1064,6 +1064,16 @@ if(BUILD_TESTING AND TARGET emusyne-gui AND NOT ANDROID)
         add_test(NAME ${settings_test} COMMAND ${settings_test}-tests)
         set_tests_properties(${settings_test} PROPERTIES LABELS "gui;offline" TIMEOUT 30)
     endforeach()
+    # Xbox 360 titles in packages: the package, the drive, and the games lists' scan (library_scan.cpp, what it needs of
+    # the rest of the GUI stood in for by the test).
+    add_executable(xbox360-content-tests src/system-tests/xbox360_content_tests.cpp ${_gui_dir}/src/library_scan.cpp
+            ${_gui_dir}/src/legacy_text.cpp)
+    target_include_directories(xbox360-content-tests PRIVATE $<TARGET_PROPERTY:emusyne-gui,INCLUDE_DIRECTORIES>)
+    target_compile_definitions(xbox360-content-tests PRIVATE $<TARGET_PROPERTY:emusyne-gui,COMPILE_DEFINITIONS>)
+    target_link_libraries(xbox360-content-tests PRIVATE emusyne-frontend emusyne-lib)
+    set_source_files_properties(src/system-tests/xbox360_content_tests.cpp PROPERTIES COMPILE_OPTIONS "-Werror")
+    add_test(NAME xbox360-content COMMAND xbox360-content-tests ${CMAKE_CURRENT_BINARY_DIR}/xbox360-content)
+    set_tests_properties(xbox360-content PROPERTIES LABELS "xbox360;gui;offline" TIMEOUT 60)
 endif()
 
 # The programs that need a core this build may leave out (EMUSYNE_CORES): not among unlisted-tests then, their tests disabled.
@@ -1092,3 +1102,4 @@ emusyne_test_needs(input-record-smoke input-record-smoke pc)
 emusyne_test_needs(input-record-smoke input-record-smoke dreamcast)
 emusyne_test_needs(launch-values-tests launch-values xbox)
 emusyne_test_needs(app-settings-tests app-settings xbox)
+emusyne_test_needs(xbox360-content-tests xbox360-content xbox360)

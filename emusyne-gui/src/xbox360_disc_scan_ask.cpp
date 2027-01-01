@@ -61,6 +61,8 @@ void imgui_emusyne_app::note_x360_disc_scan_title() {
     for (const resource_binding_instance &binding : fsys->machine->devices->resource_bindings())
         if (binding.slot_id == "disc") disc = binding.backing_path;
     xbox360_content::execution title;
+    // (A title in a package has no disc to scan.)
+    if (gc::title_package packaged; gc::read_title_package(disc, packaged)) return;
     if (!disc.empty() && gc::disc_title(disc, title, error)) x360_disc_scan_title = title.title_id;
 }
 

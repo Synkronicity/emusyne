@@ -50,6 +50,8 @@
 #include "ccd_loader.h"
 #include "disc_image.h"
 #include "xiso_loader.h"
+#include "launch_extension.h"
+#include "xbox360_game_content.h"
 #include "raw_disc_source.h"
 #include "helpers/physical_io.h"
 #include "helpers/display_geometry.h"
@@ -472,6 +474,7 @@ static u32 mfs_add_path(multi_file_set *ROMs, const char *path, bool is_folder, 
     }
     if (str_ends_with_ci(path, ".ccd"))
         return mfs_add_ccd_path(ROMs, path);
+    if (which == jsm::systems::XBOX360 && xbox360_game_content::add_title_package(*ROMs, path)) return 1;
     // An Xbox game disc shares .iso with every other disc: its XDVDFS descriptor tells them apart.
     u64 partition{}, partition_bytes{};
     if (str_ends_with_ci(path, ".xiso") || compressed_disc_name(path) ||
@@ -1463,7 +1466,7 @@ void full_system::load_current_ROMs()
     }
 
     const hardware_catalog &catalog = get_hardware_catalog();
-    const std::string extension = std::filesystem::path(launch_path).extension().string();
+    const std::string extension = launch_extension(launch_path);
     const resource_reference_description *selected =
         catalog.find_launch_resource_for_file_extension(*construction_request.mode, extension);
     if (!selected && construction_request.mode->launch_resources.size() == 1) {
@@ -1962,7 +1965,7 @@ u32 full_system::setup_system_from_path(
     }
 
     const resource_reference_description *launch = mode && path
-        ? catalog.find_launch_resource_for_file_extension(*mode, std::filesystem::path(path).extension().string())
+        ? catalog.find_launch_resource_for_file_extension(*mode, launch_extension(path))
         : nullptr;
     const resource_description *mapped = launch ? catalog.find_resource(launch->device_type_id, launch->resource_id)
                                                 : nullptr;
@@ -4344,9 +4347,15 @@ const std::string &full_system::display_name() {
     if (sys && sys->kind == jsm::systems::XBOX)
         for (physical_io_device *pio : live_pios())
             if (pio->kind == HID_DISC_DRIVE && pio->disc_drive.media_present) { disc = media_display_path(*pio); break; }
+    // An Xbox 360 title in a package: its own name, where its file's is mostly a number.
+    if (sys && sys->kind == jsm::systems::XBOX360 && machine && machine->devices)
+        if (const resource_binding_instance *binding = machine->devices->find_resource_binding({"disc"})) disc = binding->backing_path;
     if (disc != display_title_source) {
         display_title_source = disc;
-        display_title = disc.empty() ? std::string() : xiso_title(disc.c_str());
+        display_title.clear();
+        if (xbox360_game_content::title_package title; sys && sys->kind == jsm::systems::XBOX360) {
+            if (xbox360_game_content::read_title_package(disc, title)) display_title = title.name;
+        } else if (!disc.empty()) display_title = xiso_title(disc.c_str());
     }
     if (!display_title.empty()) return display_title;
     if (!machine_bundle_name.empty()) return machine_bundle_name;
@@ -4386,7 +4395,7 @@ const resource_reference_description *full_system::launch_resource_for_media(con
 const resource_reference_description *full_system::launch_resource_for_path(std::string_view path) const {
     if (!construction_request.mode) return nullptr;
     const hardware_catalog &catalog = get_hardware_catalog();
-    const std::string extension = std::filesystem::path(path).extension().string();
+    const std::string extension = launch_extension(path);
     const resource_reference_description *match =
         catalog.find_launch_resource_for_file_extension(*construction_request.mode, extension);
     if (!match && construction_request.mode->launch_resources.size() == 1)

@@ -27,6 +27,8 @@ void core::apply_guest_patches() {
     for (size_t n = 0; n < list.size(); ++n) {
         if (guest_patched >> n & 1) continue;
         const guest_patch &p = list[n];
+        // The start of a title on the hard drive: where there is one, and the game is what the console starts with.
+        if ((start_title_path.empty() || console_options.start_up != 1) && p.write.front().second == native_call_word(native_call::start_title)) continue;
         if (p.virtual_addresses) {
             // Translated as thread 0's code sees them; tried again later where any does not translate yet.
             PPC::core *was = running;
@@ -261,6 +263,7 @@ bool core::run_host_call(PPC::core &c, u32 n, u64 &cycles) {
         return true;
     }
     const auto call = static_cast<native_call>(n);
+    if (call == native_call::start_title) return start_title_call(c, cycles);
     if (call == native_call::gpu_wait_park) {
         // Its time asleep credited at the wall clock's rate, as a turn's idle park is (the host call's
         // cycles come off the chain's budget, which the run loop counts as run).

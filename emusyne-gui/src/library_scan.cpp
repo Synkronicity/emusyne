@@ -33,6 +33,8 @@
 #include "helpers/hardware_catalog.h"
 #include "qcow2_host.h"
 #include "disc_image.h"
+#include "helpers/fatx/xbox360_content.h"
+#include "xbox360_game_content.h"
 #include "xiso_loader.h"
 
 namespace fs = std::filesystem;
@@ -131,8 +133,8 @@ std::vector<std::string> split_fields(const std::string &line) {
     return fields;
 }
 
-// 2: a DVD's .chd is an Xbox disc.
-constexpr const char *cache_magic = "emusyne-library 2";
+// 2: a DVD's .chd is an Xbox disc. 3: an Xbox 360 title in a package.
+constexpr const char *cache_magic = "emusyne-library 3";
 
 void lower_priority() {
 #if defined(_WIN32)
@@ -369,10 +371,36 @@ bool library_scanner::scan(const library_request &request, cached &out) {
         }
     }
     const core_mode_description *chosen = request.chosen;
+    const core_mode_description *x360 = nullptr;
+    for (const core_mode_description *mode : modes)
+        if (mode->system == jsm::systems::XBOX360) x360 = mode;
+    // Where a file is: its folder under the games folder it was found in.
+    const auto place = [&](const fs::path &path, size_t fi) {
+        std::string where = fs::relative(path.parent_path(), folders[fi], ec).string();
+        if (ec || where == ".") where.clear();
+        // With more than one folder listed: which one it is in.
+        if (folders.size() > 1) {
+            const std::string root = fs::path(folders[fi]).filename().string();
+            where = where.empty() ? root : (fs::path(root) / where).string();
+        }
+        return where;
+    };
     for (const auto &[path, fi] : files) try {
-        const std::string &folder = folders[fi];
         const std::string ext = path.extension().string();
-        if (ext.empty() || ext_is(ext, ".zip")) continue;
+        if (ext_is(ext, ".zip")) continue;
+        // An Xbox 360 title in a package (an arcade title, a demo): told by its contents, and by the name in them. Asked of
+        // the files no other kind of game here goes by, and read only where the size can be a package's.
+        if (x360 && !(accepts(*x360, ext) && !ext_is(ext, xbox360_content::TITLE_EXTENSION)) && !is_machine(ext) && !is_xbox_disk(ext)) {
+            if (xbox360_game_content::title_package title; xbox360_game_content::read_title_package(path.string(), title)) {
+                const std::string where = place(path, fi);
+                list.push_back({title.name.empty() ? path.filename().string() : title.name, path.string(),
+                                std::string(x360->label) + (title.content_type == xbox360_content::CT_demo ? "  ·  Demo, " : "  ·  Arcade, ") +
+                                    title.licenses.short_text() + (where.empty() ? "" : "  ·  " + where),
+                                x360->system, false, AppSettings::usage_path(path.string().c_str())});
+                continue;
+            }
+        }
+        if (ext.empty()) continue;
         // A split CCI is listed by its first part (NAME.1.cci); the others are read with it.
         if (ext_is(ext, ".cci")) {
             const std::string part = path.stem().extension().string();
@@ -399,13 +427,7 @@ bool library_scanner::scan(const library_request &request, cached &out) {
         for (size_t m = 0; !runs && m < modes.size(); ++m)
             if (accepts(*modes[m], ext)) runs = modes[m];
         if (!runs) continue;
-        std::string where = fs::relative(path.parent_path(), folder, ec).string();
-        if (ec || where == ".") where.clear();
-        // With more than one folder listed: which one it is in.
-        if (folders.size() > 1) {
-            const std::string root = fs::path(folder).filename().string();
-            where = where.empty() ? root : (fs::path(root) / where).string();
-        }
+        const std::string where = place(path, fi);
         list.push_back({path.stem().string(), path.string(),
                         std::string(runs->label) + (where.empty() ? "" : "  ·  " + where), runs->system, false,
                         AppSettings::usage_path(path.string().c_str())});

@@ -23,6 +23,7 @@ std::string hex_title(u32 id) {
 
 bool core::insert_disc(read_file_buf &file) {
     eject_disc();
+    if (insert_title(file)) return true; // a title in a package, not a disc
     const u64 size = file.reference_only ? file.file_size : file.buf.size;
     if (!file.reference_only || size < 0x20000 || size % 2048) {
         std::fprintf(stderr, "[xbox360] disc %s: not a disc image the drive can map (a file of whole 2048-byte sectors)\n",
@@ -103,6 +104,7 @@ void core::eject_disc() {
     disc_came.store(false, std::memory_order_relaxed);
     sata_dvd.optical.close();
     dvd_mapping.release();
+    start_title_path.clear();
     disc_title_id = 0;
     title_drive_timing = -1;
     title_disk_us = 0;

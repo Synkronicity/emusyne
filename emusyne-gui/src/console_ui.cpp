@@ -22,6 +22,8 @@
 #include "ui_script.h"
 #include "folder_dialog.h"
 #include "xbox360_console_setup.h"
+#include "launch_extension.h"
+#include "xbox360_game_content.h"
 
 #include "application.h"
 #include "emusyne_build_config.h"
@@ -910,14 +912,17 @@ void console_ui::open_file(imgui_emusyne_app &app, const core_family_description
                     if (std::find(patterns.begin(), patterns.end(), pattern) == patterns.end()) patterns.push_back(pattern);
                 }
     std::vector<const char *> pattern_list;
-    for (const std::string &pattern : patterns) pattern_list.push_back(pattern.c_str());
+    // (An Xbox 360 title's package has no extension of its own: every file is shown there.)
+    if (std::find(patterns.begin(), patterns.end(), std::string("*") + xbox360_content::TITLE_EXTENSION) == patterns.end())
+        for (const std::string &pattern : patterns) pattern_list.push_back(pattern.c_str());
     const std::string kinds = std::string(f.label) + " games";
     const char *picked = tinyfd_openFileDialog(title.c_str(), start.empty() ? nullptr : start.c_str(),
-                                               static_cast<int>(pattern_list.size()), pattern_list.data(), kinds.c_str(), 0);
+                                               static_cast<int>(pattern_list.size()), pattern_list.empty() ? nullptr : pattern_list.data(),
+                                               kinds.c_str(), 0);
     if (!picked || !picked[0]) return;
     const fs::path path(picked);
     app.settings.set_console_value(key.c_str(), picked); // the dialog opens there next time
-    const std::string ext = path.extension().string();
+    const std::string ext = launch_extension(path);
     if (is_machine(ext)) {
         machine_bundle_manifest manifest;
         const bool ours = read_machine_bundle(picked, manifest) &&
@@ -935,7 +940,10 @@ void console_ui::open_file(imgui_emusyne_app &app, const core_family_description
     for (size_t m = 0; !runs && m < modes.size(); ++m)
         if (accepts(*modes[m])) runs = modes[m];
     if (!runs) { show_toast("The " + std::string(f.label) + " cannot run " + path.filename().string()); return; }
-    launch(app, {path.stem().string(), picked, "", runs->system, false});
+    // An Xbox 360 title's package: its own name.
+    xbox360_game_content::title_package game;
+    const bool packaged = xbox360_game_content::read_title_package(picked, game) && !game.name.empty();
+    launch(app, {packaged ? game.name : path.stem().string(), picked, "", runs->system, false});
 }
 
 // ── Orders and favorites ────────────────────────────────────────────────────────────────────────
