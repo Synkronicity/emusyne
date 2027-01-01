@@ -4,6 +4,7 @@
 // by XAM's own code, so that they are what the console would have made: offline profiles named Player2 and on (Player1 too on a
 // drive with none, which is then signed in), in the sign-in list from then on. However many controllers are there: one may be
 // switched on later.
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <utility>
