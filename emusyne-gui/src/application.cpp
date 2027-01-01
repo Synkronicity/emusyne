@@ -22904,8 +22904,10 @@ static int vulkan_main(imgui_emusyne_app &app) {
         // same events and dragging windows / nav. This is the mouse analogue of gating the pad while captured.
         if (mouse_captured) io.ConfigFlags |= ImGuiConfigFlags_NoMouse;
         else io.ConfigFlags &= ~ImGuiConfigFlags_NoMouse;
-        // The console interface tells an update before it quits, however the quit was asked (update_notice.cpp).
-        if (quit && app.console.active && app.update_before_quit()) quit = false;
+        // The console interface tells an update before it quits, however the player asked for the quit (update_notice.cpp).
+        // Not where a signal told the app to end (Steam's Game Mode leaving a game, a shutdown): that quit has 4 s, and the
+        // question held it until the app was ended at once, its drive still marked as open.
+        if (quit && app.console.active && !exit_signals::told_to_end.load(std::memory_order_acquire) && app.update_before_quit()) quit = false;
         gp::new_frame(); // snapshot pad 0 button/axis edges for this frame's input read
 
         if (ui.active()) ui.step(io, app.console, quit);
