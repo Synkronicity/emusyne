@@ -163,6 +163,13 @@ void strip_tests() {
     }
 }
 
+// The core's list of what is pending, private: a memory export put there without the draw and the renderer one takes.
+template <auto MEMBER> struct pending_of {
+    friend XBOX360::XENOS::pending_list &pending_in(XBOX360::XENOS::core &cp) { return cp.*MEMBER; }
+};
+XBOX360::XENOS::pending_list &pending_in(XBOX360::XENOS::core &cp);
+template struct pending_of<&XBOX360::XENOS::core::pending>;
+
 } // namespace
 
 int main() {
@@ -260,6 +267,34 @@ int main() {
         put(FENCE, 5);
         check(cp.retry(why, sizeof why) && cp.idle() && cp.file[0x2005] == 1, "until it is there again");
         cp.async_resolves = false;
+    }
+
+    // Constants loaded from memory an export has still to write: each is the export's once that has landed, but those a packet has
+    // written since keep what it wrote, however it came: many words in place, or one register alone.
+    {
+        static u64 retired = 0;
+        cp.renderer.retired_serial = [](void *) { return retired; };
+        constexpr u32 EXPORTED = 0x7000, WORDS = 8, CONSTANTS = 0x4000, ONE_REGISTER = 0x8000;
+        const auto load = [&](u32 from, u32 first) { ring(type3(0x2f, 3)); ring(from); ring(first); ring(WORDS); }; // LOAD_ALU_CONSTANT
+        ring(type0(CONSTANTS, WORDS)); // (each reported as written: from here on the command processor's shorter ways)
+        for (u32 k = 0; k < WORDS; ++k) ring(k);
+        check(mmio(cp, REG::CP_RB_WPTR, n), "constants written");
+        XBOX360::XENOS::pending_surface p;
+        p.serial = 1u << 20, p.begin = EXPORTED, p.end = EXPORTED + 4 * WORDS, p.exported = true;
+        pending_in(cp).push_back(p);
+        load(EXPORTED, 0);
+        ring(type0(CONSTANTS + 1, 2)); ring(101); ring(102);
+        ring(type0(CONSTANTS + 5, 1) | ONE_REGISTER); ring(105);
+        check(mmio(cp, REG::CP_RB_WPTR, n) && cp.idle(), "constants of an export to come loaded, three written over them");
+        for (u32 k = 0; k < WORDS; ++k) put(EXPORTED + 4 * k, 200 + k);
+        retired = p.serial; // the export has landed: seen at the next load from there
+        load(EXPORTED, 0x100);
+        check(mmio(cp, REG::CP_RB_WPTR, n) && cp.idle(), "loaded again once it has landed");
+        check(cp.file[CONSTANTS] == 200 && cp.file[CONSTANTS + 3] == 203 && cp.file[CONSTANTS + 7] == 207, "a constant loaded before is the export's");
+        check(cp.file[CONSTANTS + 1] == 101 && cp.file[CONSTANTS + 2] == 102, "one written since in a run of words keeps its value");
+        check(cp.file[CONSTANTS + 5] == 105, "one written since by itself keeps its value");
+        check(cp.file[CONSTANTS + 0x100] == 200 && cp.file[CONSTANTS + 0x107] == 207, "the later load is RAM's");
+        cp.renderer.retired_serial = nullptr;
     }
 
     // A capture of whole pictures ends once two more than asked for are shown, however long each takes, or where none is shown.

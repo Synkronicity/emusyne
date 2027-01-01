@@ -765,6 +765,7 @@ bool core::write_register(u32 index, u32 value, char *why, size_t why_size) {
     static const bool watched = test_env("XBOX360_REG_WATCH") != nullptr;
     if (index >= render_command::CONTEXT_BASE && !watched && written_reported[index]) {
         file[index] = value;
+        if (constants_coming && index - 0x4000u < 0x800u) constant_written(index - 0x4000u); // (as below)
         return true;
     }
     // XBOX360_REG_WATCH=first,last[,from frame] (hex register indices): each write into that range, with
