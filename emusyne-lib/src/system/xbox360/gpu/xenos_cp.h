@@ -81,6 +81,15 @@ struct core {
     // How many registers from each on are known to be in written_reported (never taken out): what write_registers asks for runs of
     // constants, hundreds of them many times a draw.
     std::array<u16, REG::REGISTER_COUNT> written_run{};
+    // Registers written for the first time, one after the other by one packet: one report for the run (report_first_writes).
+    // A console's start writes its 2,048 shader constants in two packets and its 192 fetch constants in one; a line each is a
+    // call to the host each where the machine's threads run in a virtual machine: 0.32 ms a line under Windows' hypervisor,
+    // 0.7 s of the ring's run before the boot animation's first picture.
+    struct first_written {
+        u32 first{}, count{};
+        bool open{};
+    } first_writes;
+    void report_first_writes();
     // The host renderer (xenos_draw.h), filled by its attach. With none, draws are reported, not drawn.
     renderer_port renderer;
     // The game's shader pack folder, which a host renderer takes as it attaches (the GUI's under its
