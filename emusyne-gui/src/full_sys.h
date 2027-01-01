@@ -315,6 +315,9 @@ public:
     std::string launch_path{};
     // The running game's settings id: a hash of its port_layout_key (the Xbox disc's title id, else the game
     // file's name), so moving the library keeps a game's settings. Empty with no game.
+    // Its machine could not be stopped (gui_mt_stop): threads of it may run on for as long as the program does, so neither it nor what it
+    // uses is ever taken down.
+    bool left_behind{};
     [[nodiscard]] std::string game_settings_id() const;
     // The id before 12-09 (a hash of the game file's full path), to carry its settings over.
     [[nodiscard]] std::string legacy_game_settings_id() const;

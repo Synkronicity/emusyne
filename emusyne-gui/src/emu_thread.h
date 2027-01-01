@@ -32,22 +32,33 @@ public:
 
     // The thread stops at its next frame boundary and ends. `stuck`, given: called once where it has not
     // ended within `patience` (a machine whose frame cannot end: a worker it waits on gone), to make it
-    // end; then waited for again.
-    void stop(std::chrono::milliseconds patience = std::chrono::milliseconds(0), const produce_fn &stuck = {}) {
-        if (!th.joinable()) return;
+    // end; then waited for 2 s more. False: it did not end even so, and is left behind (this object starts no other, and what
+    // the thread uses must never go).
+    bool stop(std::chrono::milliseconds patience = std::chrono::milliseconds(0), const produce_fn &stuck = {}) {
+        if (!th.joinable()) return true;
         quit.store(true, std::memory_order_relaxed);
         { std::lock_guard<std::mutex> lk(mtx); park_req = false; }
         cv.notify_all();
         if (stuck && patience.count() > 0) {
             std::unique_lock<std::mutex> lk(mtx);
-            const bool done = cv.wait_for(lk, patience, [this] { return ended; });
+            bool done = cv.wait_for(lk, patience, [this] { return ended; });
+            if (!done) {
+                lk.unlock();
+                stuck();
+                lk.lock();
+                done = cv.wait_for(lk, std::chrono::seconds(2), [this] { return ended; });
+            }
             lk.unlock();
-            if (!done) stuck();
+            if (!done) {
+                th.detach();
+                return false;
+            }
         }
         th.join();
         produce = nullptr;
         service = nullptr;
         owner_idle = nullptr;
+        return true;
     }
 
     bool running() const { return th.joinable(); }
