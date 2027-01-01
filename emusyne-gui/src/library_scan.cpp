@@ -133,8 +133,8 @@ std::vector<std::string> split_fields(const std::string &line) {
     return fields;
 }
 
-// 2: a DVD's .chd is an Xbox disc. 3: an Xbox 360 title in a package.
-constexpr const char *cache_magic = "emusyne-library 3";
+// 2: a DVD's .chd is an Xbox disc. 3: an Xbox 360 title in a package. 4: in a zip too.
+constexpr const char *cache_magic = "emusyne-library 4";
 
 void lower_priority() {
 #if defined(_WIN32)
@@ -387,12 +387,18 @@ bool library_scanner::scan(const library_request &request, cached &out) {
     };
     for (const auto &[path, fi] : files) try {
         const std::string ext = path.extension().string();
-        if (ext_is(ext, ".zip")) continue;
         // An Xbox 360 title in a package (an arcade title, a demo): told by its contents, and by the name in them. Asked of
         // the files no other kind of game here goes by, and read only where the size can be a package's.
         if (x360 && !(accepts(*x360, ext) && !ext_is(ext, xbox360_content::TITLE_EXTENSION)) && !is_machine(ext) && !is_xbox_disk(ext)) {
             if (xbox360_game_content::title_package title; xbox360_game_content::read_title_package(path.string(), title)) {
-                const std::string where = place(path, fi);
+                // (The console's own folders around it, <title ID>/000D0000, say nothing to a player.)
+                fs::path shown = path;
+                char number[16];
+                for (const u32 folder : {title.content_type, title.title_id}) {
+                    std::snprintf(number, sizeof number, "%08X", folder);
+                    if (ext_is(shown.parent_path().filename().string(), number)) shown = shown.parent_path();
+                }
+                const std::string where = place(shown, fi);
                 list.push_back({title.name.empty() ? path.filename().string() : title.name, path.string(),
                                 std::string(x360->label) + (title.content_type == xbox360_content::CT_demo ? "  ·  Demo, " : "  ·  Arcade, ") +
                                     title.licenses.short_text() + (where.empty() ? "" : "  ·  " + where),
@@ -400,7 +406,7 @@ bool library_scanner::scan(const library_request &request, cached &out) {
                 continue;
             }
         }
-        if (ext.empty()) continue;
+        if (ext.empty() || ext_is(ext, ".zip")) continue;
         // A split CCI is listed by its first part (NAME.1.cci); the others are read with it.
         if (ext_is(ext, ".cci")) {
             const std::string part = path.stem().extension().string();

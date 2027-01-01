@@ -1151,7 +1151,7 @@ void core::apply_console_options() {
     const bool language_known = query_host_language(language);
     console_options.profile = console_options.sign_in == 1 ? drive_profile() : 0;
     console_settings written = console_options;
-    if (!start_title_path.empty() && written.start_up == 1) written.start_up = 2; // the title starts from the dashboard (start_title_call)
+    if (!start_title_path.empty()) written.start_up = 2; // the title starts from the dashboard (start_title_call)
     char why[200];
     if (!apply_console_settings(nand_physical, nand, written, zone_known ? &zone : nullptr,
                                 language_known ? language : nullptr, why, sizeof why) &&

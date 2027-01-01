@@ -246,9 +246,8 @@ void xbox360_drive_page::look(std::vector<std::string> in, std::vector<std::stri
                 not_games += i >= from_folders;
                 continue;
             }
-            std::error_code ec;
             p.path = paths[i];
-            p.bytes = fs::file_size(native_path(paths[i]), ec);
+            p.bytes = p.title.bytes;
             p.chosen = i >= from_folders;
             if (p.title.name.empty()) p.title.name = file_name(p.path);
             found.push_back(std::move(p));

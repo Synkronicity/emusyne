@@ -84,17 +84,21 @@ struct drive_summary {
                                                                     const xbox360_content::install_progress &tell,
                                                                     xbox360_content::installed_title &out, std::string &error);
 
-// A title of its own in a package file (an Xbox Live Arcade title, a demo), from the package's header. Told by the file's
-// size first (a package is whole 4 KiB blocks), then its first bytes, so that a scan of a large folder opens few files.
+// A title of its own in a package file (an Xbox Live Arcade title, a demo), from the package's header; or in a zip, which is
+// read where it lies (zip_entry) and never unpacked. Told by the file's size first (a package is whole 4 KiB blocks), then its
+// first bytes, so that a scan of a large folder opens few files.
 struct title_package {
     u32 title_id{};
     u32 content_type{};
     std::string name; // the display name
     bool console_signed{}; // a CON package, which the system does not start
     xbox360_content::license_summary licenses;
+    std::string file_name; // the package's own, in a zip too
+    u64 bytes{};           // its size, unpacked
 };
 [[nodiscard]] bool read_title_package(const std::string &path, title_package &out);
-// Such a file as the disc slot's media: by reference, its header is all the machine reads of it. False when it is not one.
+// Such a file as the disc slot's media: its header is all the machine reads of it, so that one in a zip is its header alone,
+// and another goes by reference. False when it is not one.
 [[nodiscard]] bool add_title_package(multi_file_set &files, const std::string &path);
 
 // A disc image's title (.iso, an XISO or a full Redump image; .cci, .cso and .zso as the drive reads them), or that of a

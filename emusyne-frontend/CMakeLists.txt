@@ -29,6 +29,8 @@ add_library(emusyne-frontend STATIC
         src/game_content.h
         src/xbox360_game_content.cpp  # the Xbox 360's: its drive, its packages, XboxUnity
         src/xbox360_game_content.h
+        src/zip_entry.cpp  # a file in a zip, read at any offset where it lies
+        src/zip_entry.h
         src/launch_extension.cpp  # the extension a file goes by: an Xbox 360 title's package has none of its own
         src/launch_extension.h
         src/xbox360_console_setup.cpp  # an Xbox 360 of this install's own, from J-Runner with Extras' package
