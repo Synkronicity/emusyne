@@ -1123,7 +1123,7 @@ struct imgui_emusyne_app {
     bool show_xbox360_updates{};
     bool xbox360_updates_was_showing{};
     int xbox360_updates_power{-1};
-    // A 360 game's first launch looks for a title update for it (xbox360_update_ask.cpp), and waits for the answers.
+    // A 360 game's first launch asks whether to look for a title update for it (xbox360_update_ask.cpp), and waits for the answers.
     enum class x360_update_steps { none, asking, looking, offering, downloading };
     x360_update_steps x360_update_step{x360_update_steps::none};
     bool x360_update_answered{};       // the launch that follows asks no more
@@ -1135,7 +1135,8 @@ struct imgui_emusyne_app {
     void look_for_x360_update();
     void poll_x360_update();           // each frame
     void close_x360_update_wait();
-    void start_after_x360_updates(bool looked);
+    void tell_x360_no_answer();
+    void start_after_x360_updates();
     // A 360 game's first launch asks whether its disc is scanned for shaders (xbox360_disc_scan_ask.cpp), once the other
     // shader bars are through; the answer is kept for the game, and the Updates and DLC page changes it.
     enum class x360_disc_scan_answers { unasked, yes, no };
