@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <utility>
 
 #include "game_content.h"
 #include "helpers/fatx/xbox360_content.h"
@@ -212,11 +213,14 @@ copied copy_set(fatx::volume &data, backup set, const backup *newest, const std:
     return copied::yes;
 }
 
-// The oldest of a set beyond KEPT.
+// The oldest of a set beyond KEPT; never its newest whole one, which damaged ones after it would push out.
 void prune(const std::string &root, const backup &set) {
     size_t n = 0;
+    bool whole_kept = false;
     for (const backup &b : list(root, set.title_id)) {
-        if (!same_set(b, set) || b.made != set.made || ++n <= KEPT) continue;
+        if (!same_set(b, set) || b.made != set.made) continue;
+        const bool newest_whole = b.whole && !std::exchange(whole_kept, true);
+        if (++n <= KEPT || newest_whole) continue;
         std::error_code ec;
         fs::remove_all(b.folder, ec);
     }
