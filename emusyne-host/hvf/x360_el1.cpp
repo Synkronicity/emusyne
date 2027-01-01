@@ -793,6 +793,11 @@ bool prepare_x360_layout() {
 
 bool prepare_x360_machine() {
     if (!prepare_x360_layout()) return false;
+#if !defined(__APPLE__)
+    // The machine's VM: the last machine's ended with it (the GUI runs one game after another), and the code pool goes into each
+    // new one. What prepare_x360_layout did is the process's and stays. (HVF makes its VM as the machine first enters it.)
+    if (!code_memory::initialize()) return false;
+#endif
     // The PowerPC JIT's code: the pool executable at EL1 (an ordinary RW pool, no MAP_JIT); on WHP the runtime's code
     // pool, executable inside the VM. On x86-64 only the MIR tier makes code (XBOX360_JIT_MIR=only).
     jsm::mir_code::select_allocator(code_memory::allocator());
