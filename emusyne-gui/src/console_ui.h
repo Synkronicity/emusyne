@@ -338,9 +338,11 @@ private:
     notice_panel microphone_panel, steel_battalion_panel, app_notice_panel;
     // A frame of a notice's panel: drawn while open (the game paused under it), its pause given back once closed. The
     // answer chosen (an index into answers, B the last), else -1.
+    // `progress` 0 to 1: a bar under the text, with `progress_text` beneath it; below 0: none.
     int notice_panel_frame(imgui_emusyne_app &app, notice_panel &panel, bool open, const char *title,
                            const std::string &body, const std::vector<std::string> &answers,
-                           const char *back = "Not now");
+                           const char *back = "Not now",
+                           float progress = -1.0f, const std::string &progress_text = {});
     // A listed game's menu (the games list, the search of every system's): a right click on the game, L3, or the keyboard's menu
     // key. What can be done with it, and its system's settings.
     enum class game_action : u8 { play, favorite, content, drive, settings };
