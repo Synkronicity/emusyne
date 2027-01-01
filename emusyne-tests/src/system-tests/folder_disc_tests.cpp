@@ -168,6 +168,12 @@ int main() {
     check(folder_game_name(games / "Halo 3", one) == "Halo 3" && folder_game_name(games / "Halo 3", {}) == "Halo 3", "a game by itself, and with no games folder");
     check(folder_game_name(games / "MGS5" / "Disk 1", {(games / "MGS5").string(), games.string()}) == "MGS5/Disk 1", "the outermost games folder's");
     check(folder_game_name(games / "Halo 3", {(games / "Halo 3").string(), (dir / "elsewhere").string()}) == "Halo 3", "one that is a games folder itself");
+    check(folder_game_name(games / "MGS5 b" / "Disk 1", {(games / "MGS5").string()}) == "Disk 1", "a folder whose name only begins so");
+#ifdef _WIN32
+    check(folder_game_name("D:\\Games\\MGS5\\Disk 1", {"d:/games"}) == "MGS5/Disk 1" && folder_game_name("d:/games/MGS5/Disk 1", {"D:\\GAMES\\"}) == "MGS5/Disk 1" &&
+              folder_game_name("d:/MGS5/Disk 1", {"D:\\"}) == "MGS5/Disk 1" && folder_game_name("E:/games/MGS5/Disk 1", {"d:/games"}) == "Disk 1",
+          "a drive's letter and a folder in capitals or not, either separator");
+#endif
     write(dir / "Caf\xc3\xa9.txt", {1});
     check(!open_folder_disc(dir, error) && !error.empty(), "a name no disc can hold is refused");
     fs::remove_all(dir);
