@@ -627,6 +627,10 @@ public:
     // (its file's name, a multi-file image's folder); empty with no game (a BIOS). Never the machine bundle's id.
     std::string port_layout_key;
     [[nodiscard]] std::string compute_port_layout_key() const;
+    // The name of an Xbox or Xbox 360 game whose files are in a folder, as the games list has it ("MGS5/Disk 1"); empty for any other.
+    [[nodiscard]] std::string folder_game() const;
+    // The name the game's own files go by (save states, memory units): its file's, or a folder game's with its parts in one.
+    [[nodiscard]] std::string game_file_stem() const;
     // The machine's own layout before a saved machine's peripherals were restored: a game with no layout and no
     // system profile starts from it, not from what the bundle last held.
     peripheral_profile construction_layout;

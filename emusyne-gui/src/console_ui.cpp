@@ -1,3 +1,4 @@
+#include "folder_disc.h"
 #include "console_ui.h"
 
 #include "host_memory.h"
@@ -762,29 +763,10 @@ const core_mode_description *console_ui::model(imgui_emusyne_app &app, const cor
     return modes.front();
 }
 
-// The folders a family's games list scans ([console] folders.ID, '|' between them; "|" alone: none): the ones
-// chosen here, else the one folder an earlier version kept (folder.ID), else the one the full GUI last loaded its
-// games from.
 static std::vector<std::string> games_folders(imgui_emusyne_app &app, const core_family_description &f) {
-    std::vector<std::string> folders;
-    const std::string list = app.settings.get_console_value(("folders." + std::string(f.id.value)).c_str());
-    if (!list.empty()) {
-        for (size_t at = 0; at <= list.size();) {
-            const size_t bar = std::min(list.find('|', at), list.size());
-            if (bar > at) folders.push_back(list.substr(at, bar - at));
-            at = bar + 1;
-        }
-        return folders;
-    }
-    std::string folder = app.settings.get_console_value(("folder." + std::string(f.id.value)).c_str());
-    std::error_code ec;
-    for (const core_mode_description &mode : f.modes) {
-        if (!folder.empty()) break;
-        std::string last = app.settings.get_last_dir(mode.system);
-        if (!last.empty() && std::filesystem::is_directory(last, ec)) folder = std::move(last);
-    }
-    if (!folder.empty()) folders.push_back(std::move(folder));
-    return folders;
+    std::vector<jsm::systems> systems;
+    for (const core_mode_description &mode : f.modes) systems.push_back(mode.system);
+    return app.settings.games_folders(f.id.value, systems);
 }
 
 static void set_games_folders(imgui_emusyne_app &app, const core_family_description &f,
@@ -948,7 +930,9 @@ void console_ui::open_file(imgui_emusyne_app &app, const core_family_description
     // An Xbox 360 title's package: its own name.
     xbox360_game_content::title_package game;
     const bool packaged = xbox360_game_content::read_title_package(picked, game) && !game.name.empty();
-    launch(app, {packaged ? game.name : path.stem().string(), picked, "", runs->system, false});
+    // A game's files in a folder: the folder's name, as the games list has it.
+    const std::filesystem::path folder = runs->system == jsm::systems::XBOX || runs->system == jsm::systems::XBOX360 ? game_files_folder(path) : std::filesystem::path();
+    launch(app, {packaged ? game.name : folder.empty() ? path.stem().string() : folder_game_name(folder, games_folders(app, f)), picked, "", runs->system, false});
 }
 
 // ── Orders and favorites ────────────────────────────────────────────────────────────────────────

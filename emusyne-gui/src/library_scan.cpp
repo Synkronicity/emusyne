@@ -447,8 +447,9 @@ bool library_scanner::scan(const library_request &request, cached &out) {
         for (size_t m = 0; !runs && m < modes.size(); ++m)
             if (accepts(*modes[m], ext)) runs = modes[m];
         if (!runs) continue;
-        const std::string where = place(program ? path.parent_path() : path, fi);
-        list.push_back({(program ? path.parent_path().filename() : path.stem()).string(), path.string(),
+        // A game's folder goes by its whole path under the games folder, its place with it ("MGS5/Disk 1").
+        const std::string where = !program ? place(path, fi) : folders.size() > 1 ? fs::path(folders[fi]).filename().string() : std::string();
+        list.push_back({program ? fs::path(folder_game_name(path.parent_path(), folders)).make_preferred().string() : path.stem().string(), path.string(),
                         std::string(runs->label) + (where.empty() ? "" : "  ·  " + where), runs->system, false,
                         AppSettings::usage_path(path.string().c_str())});
     } catch (const std::exception &) {

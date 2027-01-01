@@ -301,6 +301,9 @@ public:
 
     // The console interface (--console, INI: [console]): each system's games folder and model.
     std::string get_console_value(const char *key) const;
+    // The folders a family's games list scans ([console] folders.ID, '|' between them; "|" alone: none): the ones chosen there, else
+    // the one folder an earlier version kept (folder.ID), else the one that one of its systems' games were last loaded from.
+    std::vector<std::string> games_folders(std::string_view family_id, const std::vector<jsm::systems> &systems) const;
     void set_console_value(const char *key, const char *value);
     // The hard disk (a .qcow2) an Xbox last played on, which its games play on until another is
     // chosen; empty for none.

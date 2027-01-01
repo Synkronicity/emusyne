@@ -6323,7 +6323,12 @@ static void remember_media_directory(AppSettings &settings, jsm::systems system,
     // A game's files in a folder: where the folder is, among the other games.
     std::string game_folder;
     if (system == jsm::systems::XBOX || system == jsm::systems::XBOX360) game_folder = game_files_folder(path).string();
-    if (!game_folder.empty()) path = game_folder.c_str();
+    if (!game_folder.empty()) {
+        // (One further in, as a set's "Disk 1": the games folder stays the one it is under.)
+        const std::string last = settings.get_last_dir(system);
+        if (!last.empty() && folder_game_name(game_folder, {last}) != std::filesystem::path(game_folder).filename().generic_string()) return;
+        path = game_folder.c_str();
+    }
     const char *forward = strrchr(path, '/');
     const char *backward = strrchr(path, '\\');
     const char *separator = forward > backward ? forward : backward;
