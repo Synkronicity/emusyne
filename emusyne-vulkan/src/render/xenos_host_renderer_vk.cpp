@@ -13,11 +13,13 @@
 #include <pthread.h>
 #endif
 #include <algorithm>
+#include <array>
 #include <functional>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
+#include "helpers/lzma.h"
 #include "helpers/test_env.h"
 #include "render/vk_context.h"
 #ifdef EMUSYNE_VULKAN_INFLATES
@@ -67,6 +69,48 @@ static u64 look_in_streams(X::shader_scan &scan, std::span<const u8> image, u64 
     return streams;
 }
 #endif
+
+// The same for LZMA, which Far Cry 3's archives are packed with: of the 7,538 containers in its shader archive 5,116 stand in
+// LZMA streams. A stream is taken to begin behind the properties nearly every packer writes (5Dh: lc 3, lp 0, pb 2) and a
+// dictionary of one power of two from 4 KB to 1 GB, at once (that game's way, its unpacked size in the archive's index) or
+// behind eight bytes of unpacked size (a .lzma file's way); its first byte is 0. With no size known it is unpacked up to the
+// next such beginning, or to what the coder cannot have written: 0 to 2 bytes past its end in that archive's 5,119.
+static u64 look_in_lzma(X::shader_scan &scan, std::span<const u8> image, u64 from, u64 end, u64 &after, lzma &unpacker, std::array<std::vector<u8>, 2> &out,
+                        std::vector<X::found_program> &found, std::vector<u64> &again) {
+    constexpr size_t MOST = 64u << 20;
+    const u8 *const data = image.data();
+    const u64 size = image.size();
+    u64 streams = 0;
+    for (u64 at = std::max(from, after); at < end && at + 18 <= size; ++at) {
+        const u8 *const next = static_cast<const u8 *>(std::memchr(data + at, 0x5d, static_cast<size_t>(std::min(end, size - 18) - at)));
+        if (!next) break;
+        at = static_cast<u64>(next - data);
+        const u32 dictionary = u32{data[at + 1]} | u32{data[at + 2]} << 8 | u32{data[at + 3]} << 16 | u32{data[at + 4]} << 24;
+        if (dictionary < 1u << 12 || dictionary > 1u << 30 || (dictionary & (dictionary - 1))) continue;
+        // (A size of all FFh is a stream with an end mark.)
+        const bool sized = !data[at + 13] && (std::all_of(data + at + 5, data + at + 13, [](u8 b) { return b == 0xff; }) || !(data[at + 9] | data[at + 10] | data[at + 11] | data[at + 12]));
+        if (data[at + 5] && !sized) continue;
+        u64 packed_end = std::min(size, at + 13 + MOST);
+        for (const u8 *look = data + at + 5; (look = static_cast<const u8 *>(std::memchr(look, 0x5d, static_cast<size_t>(data + packed_end - look)))) != nullptr; ++look)
+            if (static_cast<u64>(data + packed_end - look) >= 5 && !std::memcmp(look, data + at, 5)) {
+                packed_end = static_cast<u64>(look - data);
+                break;
+            }
+        size_t read[2]{};
+        if (!data[at + 5]) read[0] = 5 + unpacker.unpack(0x5d, dictionary, image.subspan(at + 5, packed_end - at - 5), out[0], MOST);
+        else out[0].clear();
+        if (sized && packed_end > at + 13) read[1] = 13 + unpacker.unpack(0x5d, dictionary, image.subspan(at + 13, packed_end - at - 13), out[1], MOST);
+        else out[1].clear();
+        const size_t which = out[1].size() > out[0].size();
+        const std::vector<u8> &made = out[which];
+        if (made.size() < 64) continue;
+        ++streams;
+        for (size_t shift = 0; shift < 4; ++shift) scan.forget_places(), scan.look_on_disc(std::span<const u8>(made.data() + shift, made.size() - shift), 0, made.size() - shift, found, again);
+        after = at + read[which];
+        at = after - 1;
+    }
+    return streams;
+}
 
 xenos_host_renderer::~xenos_host_renderer() { detach(); }
 
@@ -322,9 +366,12 @@ void xenos_host_renderer::program_watch::look_at_disc(X::core &cp, xenos_host_re
                 programs += some->size();
                 host.run_aside([some](xenos_renderer &r) { r.programs_on_disc(std::move(*some), false); });
             }
-#ifdef EMUSYNE_VULKAN_INFLATES
         // XBOX360_DISC_STREAMS=0 (a test's): the disc as it is alone.
         static const bool in_streams = !(test_env("XBOX360_DISC_STREAMS") && test_env("XBOX360_DISC_STREAMS")[0] == '0');
+        lzma unpacker;
+        std::array<std::vector<u8>, 2> unpacked;
+        u64 lzma_end = 0, lzma_streams = 0, in_lzma = 0;
+#ifdef EMUSYNE_VULKAN_INFLATES
         std::vector<u8> inflated;
         u64 stream_end = 0, streams = 0, in_them = 0;
 #endif
@@ -345,10 +392,11 @@ void xenos_host_renderer::program_watch::look_at_disc(X::core &cp, xenos_host_re
 #ifdef EMUSYNE_VULKAN_INFLATES
             if (u64 inside_end = 0; in_streams) inside = look_in_streams(scan, loaded, 0, loaded.size(), inside_end, inflated, found, again);
 #endif
+            if (u64 inside_end = 0; in_streams) inside += look_in_lzma(scan, loaded, 0, loaded.size(), inside_end, unpacker, unpacked, found, again);
             scan.forget_places();
             ++executables, in_executables += found.size() - before;
             if (reported)
-                std::fprintf(stderr, "[xenos disc] the executable at byte %llu: an image of %zu KB, %zu programs in it as they are, %zu more in the %llu zlib streams in it\n",
+                std::fprintf(stderr, "[xenos disc] the executable at byte %llu: an image of %zu KB, %zu programs in it as they are, %zu more in the %llu zlib and LZMA streams in it\n",
                              static_cast<unsigned long long>(at), loaded.size() >> 10, bare, found.size() - before - bare, static_cast<unsigned long long>(inside));
         };
         bool whole = true;
@@ -375,6 +423,11 @@ void xenos_host_renderer::program_watch::look_at_disc(X::core &cp, xenos_host_re
                         in_them += found.size() - plain;
                     }
 #endif
+                    if (in_streams) {
+                        const size_t before = found.size();
+                        lzma_streams += look_in_lzma(scan, cp.disc_image, from, std::min(from + STEP, size), lzma_end, unpacker, unpacked, found, again);
+                        in_lzma += found.size() - before;
+                    }
                     if (cp.executable_image)
                         for (u64 at = (from + SECTOR - 1) / SECTOR * SECTOR; at + 4 <= std::min(from + STEP, size); at += SECTOR) {
                             if (std::memcmp(image + at, "XEX2", 4)) continue;
@@ -414,6 +467,8 @@ void xenos_host_renderer::program_watch::look_at_disc(X::core &cp, xenos_host_re
         if (streams)
             std::fprintf(stderr, "[xenos disc] %llu of them in the %llu zlib streams on it\n", static_cast<unsigned long long>(in_them), static_cast<unsigned long long>(streams));
 #endif
+        if (lzma_streams)
+            std::fprintf(stderr, "[xenos disc] %llu of them in the %llu LZMA streams on it\n", static_cast<unsigned long long>(in_lzma), static_cast<unsigned long long>(lzma_streams));
         if (executables || executables_shut)
             std::fprintf(stderr, "[xenos disc] %llu of them in the %llu executables on it, read as the console loads them; %llu more executables not read, %zu of them to try with the running console's keys\n",
                          static_cast<unsigned long long>(in_executables), static_cast<unsigned long long>(executables), static_cast<unsigned long long>(executables_shut), later.size());
