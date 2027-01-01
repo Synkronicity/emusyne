@@ -67,6 +67,25 @@ void polygon_mode_tests() {
     check(edges(DUAL | 1 | faces(TRIANGLES, LINES), 4) && !edges(DUAL | 1 | faces(LINES, TRIANGLES), 4), "the front faces culled: the back's kind");
 }
 
+// Shapes the host has not.
+void shape_tests() {
+    namespace X = XBOX360::XENOS;
+    const auto draw = [](u32 prim, u32 count) { return count << 16 | 2 << 6 | prim; }; // (its indices its corners' numbers)
+    check(X::plain_shape(draw(14, 8)) == draw(6, 8) && X::plain_shape(draw(14, 7)) == draw(6, 6), "a quad strip, and one with a corner too many");
+    check(X::plain_shape(draw(15, 5)) == draw(5, 5), "a polygon");
+    check(X::plain_shape(draw(13, 10)) == draw(13, 8) && X::plain_shape(draw(8, 5)) == draw(8, 3) && X::plain_shape(draw(8, 2)) == draw(8, 0), "what lacks corners");
+    bool same = true;
+    for (const u32 prim : {1, 2, 3, 4, 5, 6, 7, 12, 16}) same &= X::plain_shape(draw(prim, 7) | 1 << 11) == (draw(prim, 7) | 1 << 11);
+    check(same && X::plain_shape(draw(13, 8)) == draw(13, 8) && X::plain_shape(draw(8, 3)) == draw(8, 3), "others as they are");
+    using list = std::vector<u32>;
+    check(X::closed_loops(list{4, 5, 6}, ~0u) == list{4, 5, 6, 4}, "a line loop");
+    check(X::closed_loops(list{1, 2, 3, 99, 7, 8, 99, 5, 99}, 99) == list{1, 2, 3, 1, 99, 7, 8, 7}, "loops with a reset index, one of a single corner");
+    check(X::closed_loops(list{}, ~0u).empty() && X::closed_loops(list{3}, ~0u).empty(), "nothing to close");
+    const std::vector<u8> halves{0, 1, 0, 2, 0, 3}, words{0xff, 0, 0, 1, 0, 0, 1, 2};
+    check(X::index_at(halves, 0, false, 1) == 1 && X::index_at(halves, 1, false, 1) == 2 && X::index_at(halves, 2, false, 1) == 3, "16-bit indices, swapped in halves");
+    check(X::index_at(words, 0, true, 2) == 1 && X::index_at(words, 1, true, 2) == 0x102, "32-bit indices, 24 bits of them");
+}
+
 void strip_tests() {
     using namespace XBOX360::XENOS;
     constexpr u32 AT = 0x13884000, BAND = 11 * 40 * 4096; // 352 rows of a surface 1280 wide
@@ -193,6 +212,7 @@ template struct pending_of<&XBOX360::XENOS::core::pending>;
 
 int main() {
     polygon_mode_tests();
+    shape_tests();
     strip_tests();
     XBOX360::XENOS::core cp;
     cp.reset();

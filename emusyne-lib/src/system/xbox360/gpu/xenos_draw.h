@@ -1576,6 +1576,12 @@ struct texture_index {
     bool blocks{}; // (renderer_port::keeps_blocks)
 };
 
+// Shapes the host has not (xenos_draw/shapes.inc): an initiator with a type the renderer draws; a line loop's indices as a strip's;
+// an index of a buffer in memory.
+[[nodiscard]] u32 plain_shape(u32 initiator);
+[[nodiscard]] std::vector<u32> closed_loops(std::span<const u32> in, u32 reset);
+[[nodiscard]] u32 index_at(std::span<const u8> bytes, u32 n, bool wide, u32 endian);
+
 // `pending`: resolves not in RAM yet; where the command reads their bytes it is linked to their
 // pictures or marked needs_settle (and not recorded). `textures`: the renderer's textures, where
 // the command processor keeps count (a draw's copy is then made only of those it lacks).
