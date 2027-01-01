@@ -1343,7 +1343,9 @@ void xenos_renderer::open_pack() {
     // The jobs, each recipe to a thread by its key: its render pass made here, before the worker runs.
     p.lanes = threads;
     if (const char *kept = test_env("XBOX360_QUICK_THREADS"); kept) p.quick_threads = static_cast<u32>(std::strtoul(kept, nullptr, 10));
-    else p.quick_threads = !inputs_kept || threads < 3 ? 0 : threads < 5 ? 1 : threads < 7 ? 2 : 3;
+    // (None where each thread has its own cache, and so its own lane: no other takes what stands in a kept one's. On an M4 two of
+    // five were kept, and 500 pipelines of Rise of the Tomb Raider's menu stood there, the interpreter drawing for them.)
+    else p.quick_threads = own_caches || !inputs_kept || threads < 3 ? 0 : threads < 5 ? 1 : threads < 7 ? 2 : 3;
     // XBOX360_PACK_WEIGHED=0 (tests'): the one drawn last first.
     p.weighed = interp_mode && !fast_linking && !(test_env("XBOX360_PACK_WEIGHED") && test_env("XBOX360_PACK_WEIGHED")[0] == '0');
     p.shared_cache = !own_caches;
