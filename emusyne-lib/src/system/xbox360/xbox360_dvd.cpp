@@ -6,6 +6,7 @@
 #include "xbox360_bus.h"
 #include "helpers/disc_layout.h"
 #include "helpers/fatx/xbox360_content.h"
+#include "helpers/host_call.h"
 #include "helpers/test_env.h"
 
 // The DVD drive on the first SATA port: a disc's game partition, mapped into memory, read by the
@@ -44,7 +45,21 @@ bool core::insert_disc(read_file_buf &file, const disc_layout *files) {
         const std::lock_guard still(xenos_gpu.cp.disc_moves);
         xenos_gpu.cp.disc_image = {static_cast<const u8 *>(dvd_mapping.ptr), static_cast<size_t>(dvd_mapping.sz)};
         xenos_gpu.cp.disc_looked = [this](u64 from, u64 bytes) { dvd_mapping.forget(from, bytes); };
+        xenos_gpu.cp.disc_needed = [this](u64 from, u64 to) { return to > from && dvd_mapping.need(from, to - from) ? dvd_mapping.next_file(to - 1) : 0; };
     }
+    sata_dvd.optical.read_context = this;
+    sata_dvd.optical.read_at = [](void *context, u64 offset, u8 *out, u64 bytes) {
+        // (On the host: a file may be opened for it.)
+        struct copy { const simplebuf8 &disc; u64 offset; u8 *out; u64 bytes; bool there; } all{static_cast<core *>(context)->dvd_mapping, offset, out, bytes, false};
+        if (offset > all.disc.sz || bytes > all.disc.sz - offset) return false;
+        host_call([](void *of) {
+            copy &c = *static_cast<copy *>(of);
+            c.there = c.disc.need(c.offset, c.bytes);
+            if (c.there) std::memcpy(c.out, static_cast<const u8 *>(c.disc.ptr) + c.offset, static_cast<size_t>(c.bytes));
+            return 0;
+        }, &all);
+        return all.there;
+    };
     // XBOX360_DISC_THREAD=0: every read copied out of the mapping as it is asked for, as before 2026-12-22.
     if (!(test_env("XBOX360_DISC_THREAD") && test_env("XBOX360_DISC_THREAD")[0] == '0')) {
         disc_reads.open(static_cast<const u8 *>(dvd_mapping.ptr), dvd_mapping.sz,
@@ -53,14 +68,7 @@ bool core::insert_disc(read_file_buf &file, const disc_layout *files) {
                             self->disc_came.store(true, std::memory_order_release);
                             self->free_wake(DEVICE);
                         },
-                        this);
-        sata_dvd.optical.read_context = this;
-        sata_dvd.optical.read_at = [](void *context, u64 offset, u8 *out, u64 bytes) {
-            const auto &disc = static_cast<core *>(context)->dvd_mapping;
-            if (offset > disc.sz || bytes > disc.sz - offset) return false;
-            std::memcpy(out, static_cast<const u8 *>(disc.ptr) + offset, static_cast<size_t>(bytes));
-            return true;
-        };
+                        this, [](void *context, u64 offset, u64 count) { return static_cast<core *>(context)->dvd_mapping.need(offset, count); });
         sata_dvd.optical.start_at = [](void *context, u64 offset, u8 *out, u64 bytes) {
             auto *self = static_cast<core *>(context);
             return self->disc_reads.start(offset, out, bytes, !self->free_running.load(std::memory_order_acquire));
@@ -71,12 +79,11 @@ bool core::insert_disc(read_file_buf &file, const disc_layout *files) {
     // Its title (default.xex's execution info), for the titles that need their own drive timing.
     xbox360_content::execution title{};
     std::string title_error;
-    const u8 *const base = static_cast<const u8 *>(dvd_mapping.ptr);
     const u64 bytes = dvd_mapping.sz;
     const bool titled = xbox360_content::read_disc_title(
-        [base, bytes](u64 offset, std::span<u8> out) {
-            if (offset > bytes || out.size() > bytes - offset) return false;
-            std::memcpy(out.data(), base + offset, out.size());
+        [this, bytes](u64 offset, std::span<u8> out) {
+            if (offset > bytes || out.size() > bytes - offset || !dvd_mapping.need(offset, out.size())) return false;
+            std::memcpy(out.data(), static_cast<const u8 *>(dvd_mapping.ptr) + offset, out.size());
             return true;
         },
         bytes, title, title_error);
@@ -101,6 +108,7 @@ void core::eject_disc() {
         const std::lock_guard still(xenos_gpu.cp.disc_moves);
         xenos_gpu.cp.disc_image = {};
         xenos_gpu.cp.disc_looked = {};
+        xenos_gpu.cp.disc_needed = {};
     }
     disc_reads.close();
     disc_came.store(false, std::memory_order_relaxed);

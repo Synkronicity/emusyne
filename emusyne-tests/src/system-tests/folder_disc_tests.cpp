@@ -6,6 +6,7 @@
 #include <fstream>
 #include <map>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "folder_disc.h"
@@ -115,6 +116,21 @@ int main() {
         const bool is_mapped = disc->layout() && mapped.map_layout(*disc->layout(), error);
         check(is_mapped, "mapped: " + error);
         if (!is_mapped) return 1;
+        // Its files come as they are needed: by two threads at once here, in pieces that cross from one file into the next.
+        const auto read_through = [&](size_t from, size_t step) {
+            bool same = true;
+            for (size_t at = from; at < whole.size(); at += step) {
+                const size_t n = std::min<size_t>(50000, whole.size() - at);
+                same &= mapped.need(at, n) && !std::memcmp(mapped.ptr + at, whole.data() + at, n);
+            }
+            return same;
+        };
+        bool other = false;
+        std::thread second([&] { other = read_through(0, 40000); });
+        const bool first = read_through(0, 30000);
+        second.join();
+        check(first && other, "read by two threads, its files opened meanwhile");
+        check(mapped.need(0, mapped.sz) && mapped.need(mapped.sz, 0) && !mapped.need(mapped.sz - 1, 2), "all of it, nothing, and past its end");
         check(mapped.sz == whole.size() && !std::memcmp(mapped.ptr, whole.data(), whole.size()), "the mapped disc is the one that is read");
         mapped.forget(0, mapped.sz);
         check(!std::memcmp(mapped.ptr, whole.data(), whole.size()), "still, once its pages were let go");
@@ -126,6 +142,22 @@ int main() {
         check(!whole[size_t{x.sector} * 2048 + x.bytes] && !disc->read(disc->size() - 1, whole.data(), 2), "nothing past an end");
     }
     disc.reset(); // (Windows deletes no folder whose files are open.)
+#ifdef _WIN32
+    // A file that is gone when it is first needed: its own bytes cannot be read, those of the others can. (Renamed while the disc is
+    // mapped, which Windows refuses for a file that is open: none is before it is needed.)
+    if (const auto fresh = open_folder_disc(dir, error)) {
+        simplebuf8 rest;
+        const found gone = look_path(*fresh, "media2/Deep/er/last.dat"), there = look_path(*fresh, "default.xex");
+        const u64 at = u64{gone.sector} * 2048, good = u64{there.sector} * 2048;
+        const auto is = [&](u64 from, const std::vector<u8> &bytes) { return rest.need(from, bytes.size()) && !std::memcmp(rest.ptr + from, bytes.data(), bytes.size()); };
+        check(rest.map_layout(*fresh->layout(), error) && is(good, files["default.xex"]), "one file of it");
+        fs::rename(dir / "media2/Deep/er/last.dat", dir / "media2/Deep/er/away.dat");
+        check(!rest.need(at + 5, 1) && !rest.need(0, rest.sz) && is(good, files["default.xex"]), "a file that is gone");
+        fs::rename(dir / "media2/Deep/er/away.dat", dir / "media2/Deep/er/last.dat");
+        check(is(at, files["media2/Deep/er/last.dat"]), "and is there again");
+        check(rest.next_file(at) >= at + gone.bytes && rest.next_file(at) < rest.sz && rest.next_file(rest.sz - 1) == rest.sz, "where the next file begins");
+    }
+#endif
     check(game_files_folder(dir) == dir && game_files_folder(dir / "default.xex") == dir, "the folder, or the program in it");
     check(game_files_folder(dir / "nxeart").empty() && game_files_folder(dir / "Media").empty(), "another file, a folder without a program");
     write(dir / "Caf\xc3\xa9.txt", {1});

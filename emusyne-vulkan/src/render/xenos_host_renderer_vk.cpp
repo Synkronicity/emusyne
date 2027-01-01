@@ -593,6 +593,15 @@ void xenos_host_renderer::program_watch::look_at_disc(X::core &cp, xenos_host_re
                     u32 next = 0, ready = threads == 1 ? steps : 0;
                     bool stop = false;
                     std::atomic<u32> done{0};
+                    // How far each step may read: to the end of the last file it touches, as no stream, package or executable goes on
+                    // in the next one. A file that cannot be read ends the pass: the disc is looked through again at the next start.
+                    std::vector<u64> reach(steps, size);
+                    const auto needed = [&](u32 i) {
+                        const u64 at = from + u64{i} * STEP;
+                        if (cp.disc_needed) reach[i] = cp.disc_needed(at, std::min(at + STEP, size));
+                        return reach[i] != 0;
+                    };
+                    if (threads == 1) stop = !needed(0);
                     // The pass's own thread, between its steps: how far the pass is, and whether it is to end.
                     const auto between = [&] {
                         renderer.disc_read(std::min(from + u64{done.load(std::memory_order_relaxed)} * STEP, size), size, false);
@@ -617,7 +626,7 @@ void xenos_host_renderer::program_watch::look_at_disc(X::core &cp, xenos_host_re
                                 if ((i = next++) + 1 >= steps) brought.notify_all();
                             }
                             const u64 at = from + u64{i} * STEP;
-                            look_at_step(disc, at, std::min(at + STEP, size), STEP, in_streams, with, looked[i]);
+                            look_at_step(disc.first(reach[i]), at, std::min(at + STEP, size), STEP, in_streams, with, looked[i]);
                             done.fetch_add(1, std::memory_order_relaxed);
                             if (own && between()) return;
                         }
@@ -630,6 +639,14 @@ void xenos_host_renderer::program_watch::look_at_disc(X::core &cp, xenos_host_re
                         });
                     for (u32 i = 0; i < steps && threads > 1; ++i) {
                         constexpr u64 PAGE = 4096;
+                        if (!needed(i)) {
+                            {
+                                const std::lock_guard held(turn);
+                                stop = true;
+                            }
+                            brought.notify_all();
+                            break;
+                        }
                         for (u64 at = from + u64{i} * STEP, end = std::min(at + STEP, size); at < end; at += PAGE) static_cast<void>(*static_cast<const volatile u8 *>(disc.data() + at));
                         {
                             const std::lock_guard held(turn);
@@ -666,13 +683,13 @@ void xenos_host_renderer::program_watch::look_at_disc(X::core &cp, xenos_host_re
                                 if (std::memcmp(image + x, "XEX2", 4)) continue;
                                 bool with_running = false;
                                 const auto asked = std::chrono::steady_clock::now();
-                                const std::vector<u8> loaded = cp.executable_image(cp.disc_image.subspan(x, std::min(size - x, EXECUTABLE_MOST)), {}, with_running);
+                                const std::vector<u8> loaded = cp.executable_image(cp.disc_image.subspan(x, std::min(reach[i] - x, EXECUTABLE_MOST)), {}, with_running);
                                 const auto spent = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - asked).count(); };
                                 if (loaded.empty()) {
                                     executables_s += spent();
                                     ++executables_shut;
                                     // (The image's bytes: in its security block, which its header's word at 16 places.)
-                                    if (const u64 security = x + (u32{image[x + 16]} << 24 | u32{image[x + 17]} << 16 | u32{image[x + 18]} << 8 | image[x + 19]); with_running && security + 8 <= size)
+                                    if (const u64 security = x + (u32{image[x + 16]} << 24 | u32{image[x + 17]} << 16 | u32{image[x + 18]} << 8 | image[x + 19]); with_running && security + 8 <= reach[i])
                                         later.emplace_back(u32{image[security + 4]} << 24 | u32{image[security + 5]} << 16 | u32{image[security + 6]} << 8 | image[security + 7], x);
                                     if (reported)
                                         std::fprintf(stderr, "[xenos disc] the executable at byte %llu: not read%s (%.0f ms)\n", static_cast<unsigned long long>(x), with_running ? " yet" : "",
@@ -748,11 +765,12 @@ void xenos_host_renderer::program_watch::look_at_disc(X::core &cp, xenos_host_re
             for (size_t i = 0; i < later.size(); ++i) {
                 const std::lock_guard still(cp.disc_moves);
                 if (cp.disc_image.data() != image || cp.disc_image.size() != size) break;
-                const u64 at = later[i].second;
+                const u64 at = later[i].second, end = cp.disc_needed ? cp.disc_needed(at, at + 1) : size;
+                if (!end) continue;
                 bool with_running = false;
-                const std::vector<u8> loaded = cp.executable_image(cp.disc_image.subspan(at, std::min(size - at, EXECUTABLE_MOST)), i < 2 ? std::span<const u8>(hypervisor) : std::span<const u8>(), with_running);
+                const std::vector<u8> loaded = cp.executable_image(cp.disc_image.subspan(at, std::min(end - at, EXECUTABLE_MOST)), i < 2 ? std::span<const u8>(hypervisor) : std::span<const u8>(), with_running);
                 if (!loaded.empty()) look_in_executable(loaded, at, found);
-                if (cp.disc_looked) cp.disc_looked(at, std::min(size - at, EXECUTABLE_MOST));
+                if (cp.disc_looked) cp.disc_looked(at, std::min(end - at, EXECUTABLE_MOST));
             }
             std::fprintf(stderr, "[xenos disc] %llu more programs in %llu executables that the running console's keys opened, %.1f s after its kernel was up\n",
                          static_cast<unsigned long long>(in_executables - before), static_cast<unsigned long long>(executables - opened_before),

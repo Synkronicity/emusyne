@@ -28,17 +28,20 @@ public:
 
     ~disc_reader_thread() { close(); }
 
-    // `came`: called on the reader's thread as a read is over.
-    void open(const u8 *mapped, u64 size, void (*when_came)(void *), void *context) {
+    // `came`: called on the reader's thread as a read is over. `needs`: asked before bytes of the image are read, false where they
+    // cannot be (a folder's files, mapped as they are first needed); none: all of it is there.
+    void open(const u8 *mapped, u64 size, void (*when_came)(void *), void *context, bool (*needs)(void *, u64, u64) = nullptr) {
         close();
         image = mapped;
         bytes = size;
         came = when_came;
         came_context = context;
+        needed = needs;
         read_when = std::vector<std::atomic<u32>>(static_cast<size_t>((size + CHUNK - 1) / CHUNK));
         opened = std::chrono::steady_clock::now();
         stopping = false;
         asked = done = 0;
+        failed = false;
         thread = std::thread([this] { run(); });
     }
 
@@ -61,12 +64,14 @@ public:
         if (now || in_memory(offset, count)) {
             // On the host: a machine in a VM leaves it for each page of the file it touches first (40 us or so: 10 to 30% of
             // a thread's time where Red Dead Redemption copies its disc to the hard disk), and for this once.
-            struct copy { u8 *to; const u8 *from; size_t count; } all{out, image + offset, static_cast<size_t>(count)};
+            struct copy { disc_reader_thread *self; u8 *to; u64 from; size_t count; bool there; } all{this, out, offset, static_cast<size_t>(count), false};
             host_call([](void *context) {
-                const copy &c = *static_cast<const copy *>(context);
-                std::memcpy(c.to, c.from, c.count);
+                copy &c = *static_cast<copy *>(context);
+                c.there = c.self->has(c.from, c.count);
+                if (c.there) std::memcpy(c.to, c.self->image + c.from, c.count);
                 return 0;
             }, &all);
+            if (!all.there) return DA_failed;
             at_once.fetch_add(1, std::memory_order_relaxed);
             return DA_done;
         }
@@ -86,6 +91,7 @@ public:
     disc_answers take(u8 *out, u64 count) {
         const std::lock_guard held(lock);
         if (done != asked || given.size() != count) return DA_started;
+        if (failed) return DA_failed;
         std::memcpy(out, given.data(), static_cast<size_t>(count));
         return DA_done;
     }
@@ -110,9 +116,11 @@ private:
         }
         return true;
     }
+    [[nodiscard]] bool has(u64 offset, u64 count) const { return !needed || needed(came_context, offset, count); }
     // A chunk's pages brought into memory: a byte of each.
     void touch(u64 chunk) {
         const u64 from = chunk * CHUNK, to = std::min(from + CHUNK, bytes);
+        if (!has(from, to - from)) return;
         for (u64 at = from; at < to; at += 0x1000) static_cast<void>(*const_cast<const volatile u8 *>(image + at));
         read_when[static_cast<size_t>(chunk)].store(seconds(), std::memory_order_relaxed);
     }
@@ -127,11 +135,13 @@ private:
             mine.swap(into);
             held.unlock();
             const u64 count = mine.size(), last = (offset + count - 1) / CHUNK;
-            std::memcpy(mine.data(), image + offset, static_cast<size_t>(count));
+            const bool there = has(offset, count);
+            if (there) std::memcpy(mine.data(), image + offset, static_cast<size_t>(count));
             held.lock();
             if (id != asked) continue; // dropped: another was asked for meanwhile
             given.swap(mine);
             done = id;
+            failed = !there;
             held.unlock();
             came(came_context);
             // The rest of its chunks, then those after it, until another read is asked for.
@@ -146,6 +156,7 @@ private:
     u64 bytes{};
     void (*came)(void *){};
     void *came_context{};
+    bool (*needed)(void *, u64, u64){};
     std::vector<std::atomic<u32>> read_when; // by chunk: the second it was last read in, from 1; 0 never
     std::chrono::steady_clock::time_point opened{};
     std::thread thread;
@@ -156,6 +167,7 @@ private:
     u32 asked{}, done{};
     std::atomic<u32> latest{};
     bool stopping{};
+    bool failed{}; // the read that is over: its bytes could not be read
 };
 
 } // namespace XBOX360

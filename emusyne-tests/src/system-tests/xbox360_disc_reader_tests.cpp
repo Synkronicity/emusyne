@@ -71,6 +71,14 @@ int main() {
         if (got == DA_started) finish(reader, second);
         if (!same(at * 0x1000, second)) { check(false, "a read after a dropped one"); break; }
     }
+    // An image of which a part cannot be read: a read of it fails, late or at once, and what is read ahead into it fails nobody.
+    arrivals b;
+    reader.open(image.data(), image.size(), &arrivals::came, &b, [](void *, u64 offset, u64 count) { return offset >= 0x300000 || offset + count <= 0x200000; });
+    check(reader.start(0x1f8000, out.data(), out.size(), false) == DA_started && finish(reader, out) == DA_done && same(0x1f8000, out), "up to the part that cannot be read");
+    check(reader.start(0x1fc000, out.data(), out.size(), false) == DA_started && finish(reader, out) == DA_failed, "into it, late");
+    check(reader.start(0x280000, out.data(), out.size(), true) == DA_failed, "in it, now");
+    const disc_answers after = reader.start(0x300000, out.data(), out.size(), false); // (at once where it was read ahead)
+    check((after == DA_done || (after == DA_started && finish(reader, out) == DA_done)) && same(0x300000, out), "and after it");
     reader.close();
     if (!failures) std::puts("xbox360-disc-reader-tests: passed");
     return failures != 0;
