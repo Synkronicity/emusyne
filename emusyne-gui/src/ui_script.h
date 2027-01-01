@@ -42,6 +42,7 @@ private:
     };
     std::vector<held_button> buttons;
     bool attach_pad();
+    void take_pad_out(size_t n);
     void take_pads_out();
     bool hold_buttons(const std::string &names, i32 frames);
     std::string shot_path;

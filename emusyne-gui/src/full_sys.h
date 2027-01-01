@@ -313,6 +313,8 @@ public:
     multi_file_set ROMs;
     multi_file_set BIOSes;
     std::string launch_path{};
+    // The ports the controllers were given in this run of the machine, by SDL's number for each (resolve_pad_ports).
+    mutable std::map<u32, int> pad_ports_given;
     // The running game's settings id: a hash of its port_layout_key (the Xbox disc's title id, else the game
     // file's name), so moving the library keeps a game's settings. Empty with no game.
     // Its machine could not be stopped (gui_mt_stop): threads of it may run on for as long as the program does, so neither it nor what it

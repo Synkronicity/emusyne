@@ -920,9 +920,11 @@ static int named_player_pad(const AppSettings &settings, const char *core_key, i
 }
 
 // Each connected pad's port (0: none): the player it is named for, else its saved one unless another pad is named
-// for that, else the lowest of the system's ports no other pad has, in pad
-// order, so two new pads take two ports. The keyboard and mouse don't count; with every port taken a pad gets none,
-// or the one of a Steam Deck's own controls.
+// for that, else the one it has had in this run of the machine (a controller that comes or goes moves no other player), else
+// the lowest of the system's ports no other pad has, in pad
+// order, so two new pads take two ports. The keyboard and mouse don't count; with every port taken a pad gets none.
+// A Steam Deck's own controls take one that is left over, and give theirs up for a controller that would get none (a docked
+// Deck, three players, and an Xbox 360's three ports).
 // The running machine's ports when it is the system `core_key` names, else the catalog's.
 static std::vector<int> resolve_pad_ports(const AppSettings &settings, const char *core_key, const full_system *fsys) {
     const int pads = gp::count();
@@ -942,34 +944,40 @@ static std::vector<int> resolve_pad_ports(const AppSettings &settings, const cha
             saved[i] = player;
             if (player >= 1 && player <= 4) taken[player] = true;
         }
-    std::vector<controller_port> ports;
-    bool resolved_ports = false;
+    bool all_saved = true;
+    for (int i = 0; i < pads; ++i)
+        if (saved[i] >= 0) result[i] = saved[i];
+        else all_saved = false;
+    if (all_saved) return result;
+    const char *running = fsys && fsys->sys ? AppSettings::sys_to_core_key(fsys->sys->kind) : nullptr;
+    const bool runs = running && std::strcmp(running, core_key) == 0 && fsys->machine && fsys->machine->devices;
+    const std::vector<controller_port> ports = runs ? controller_ports(core_key, fsys->machine->devices.get(), fsys->machine->root_device_id)
+                                                    : controller_ports(core_key, nullptr, 0);
+    bool open[5]{};
+    for (const controller_port &port : ports)
+        if (port.number >= 1 && port.number <= 4) open[port.number] = !taken[port.number];
+    std::map<u32, int> none, &given = runs ? fsys->pad_ports_given : none;
+    const auto id = [](int pad) { return static_cast<u32>(SDL_GetGamepadID(gp::handle(pad))); };
+    const auto take = [&](int pad, int port) {
+        open[port] = false;
+        result[pad] = given[id(pad)] = port;
+    };
+    const auto waits = [&](int pad) { return saved[pad] < 0 && !result[pad]; };
+    for (int i = 0; i < pads; ++i)
+        if (const auto had = given.find(id(i)); saved[i] < 0 && had != given.end() && had->second >= 1 && open[had->second]) take(i, had->second);
+    int left = static_cast<int>(std::count(std::begin(open), std::end(open), true));
+    for (int i = 0; i < pads; ++i) left -= waits(i) && !gp::deck_controls_idx(i);
+    for (int i = 0; i < pads && left < 0; ++i)
+        if (saved[i] < 0 && result[i] && gp::deck_controls_idx(i)) {
+            open[std::exchange(result[i], 0)] = true;
+            given.erase(id(i));
+            ++left;
+        }
     for (int i = 0; i < pads; ++i) {
-        if (saved[i] >= 0) {
-            result[i] = saved[i];
-            continue;
-        }
-        if (!resolved_ports) {
-            const char *running = fsys && fsys->sys ? AppSettings::sys_to_core_key(fsys->sys->kind) : nullptr;
-            ports = running && std::strcmp(running, core_key) == 0 && fsys->machine && fsys->machine->devices
-                ? controller_ports(core_key, fsys->machine->devices.get(), fsys->machine->root_device_id)
-                : controller_ports(core_key, nullptr, 0);
-            resolved_ports = true;
-        }
-        for (const controller_port &port : ports) // by number
-            if (port.number >= 1 && port.number <= 4 && !taken[port.number]) {
-                result[i] = port.number;
-                taken[port.number] = true;
-                break;
-            }
-    }
-    // More controllers than ports: a Steam Deck's own controls give theirs up, unless it was chosen for them (a docked Deck, three
-    // players, and an Xbox 360's three ports).
-    for (size_t own = 0; own < result.size(); ++own) {
-        if (saved[own] >= 0 || result[own] < 1 || !gp::deck_controls_idx(static_cast<i32>(own))) continue;
-        for (size_t i = 0; i < result.size(); ++i)
-            if (saved[i] < 0 && !result[i] && !gp::deck_controls_idx(static_cast<i32>(i))) {
-                result[i] = std::exchange(result[own], 0);
+        if (!waits(i) || (gp::deck_controls_idx(i) && left-- <= 0)) continue;
+        for (int port = 1; port <= 4; ++port)
+            if (open[port]) {
+                take(i, port);
                 break;
             }
     }
