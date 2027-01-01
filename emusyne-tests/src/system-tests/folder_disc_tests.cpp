@@ -91,7 +91,7 @@ int main() {
     fs::create_directories(dir / "nothing in it");
 
     std::string error;
-    const auto disc = open_folder_disc(dir, error);
+    auto disc = open_folder_disc(dir, error);
     check(disc != nullptr, "the folder opens: " + error);
     if (disc) {
         check(disc->size() % 2048 == 0 && !std::strcmp(disc->kind(), "folder"), "whole sectors");
@@ -112,7 +112,9 @@ int main() {
         check(all && whole == pieces, "read in pieces");
         // And as the machine has it, one piece of memory.
         simplebuf8 mapped;
-        check(disc->layout() && mapped.map_layout(*disc->layout(), error), "mapped: " + error);
+        const bool is_mapped = disc->layout() && mapped.map_layout(*disc->layout(), error);
+        check(is_mapped, "mapped: " + error);
+        if (!is_mapped) return 1;
         check(mapped.sz == whole.size() && !std::memcmp(mapped.ptr, whole.data(), whole.size()), "the mapped disc is the one that is read");
         mapped.forget(0, mapped.sz);
         check(!std::memcmp(mapped.ptr, whole.data(), whole.size()), "still, once its pages were let go");
@@ -123,6 +125,7 @@ int main() {
         const found x = look_path(*disc, "default.xex");
         check(!whole[size_t{x.sector} * 2048 + x.bytes] && !disc->read(disc->size() - 1, whole.data(), 2), "nothing past an end");
     }
+    disc.reset(); // (Windows deletes no folder whose files are open.)
     check(game_files_folder(dir) == dir && game_files_folder(dir / "default.xex") == dir, "the folder, or the program in it");
     check(game_files_folder(dir / "nxeart").empty() && game_files_folder(dir / "Media").empty(), "another file, a folder without a program");
     write(dir / "Caf\xc3\xa9.txt", {1});
