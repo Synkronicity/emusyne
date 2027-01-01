@@ -181,6 +181,21 @@ bool simplebuf8::flush(u64 offset, u64 length) {
 #endif
 }
 
+void simplebuf8::forget(u64 offset, u64 length) const {
+    if (!map_base || offset >= map_len) return;
+    if (length > map_len - offset) length = map_len - offset;
+#ifdef _WIN32
+    // (A view's pages stay in the working set until Windows wants them: not let go here.)
+    (void)length;
+#else
+    const auto page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0) return;
+    const u64 page_mask = static_cast<u64>(page_size) - 1;
+    const u64 from = (offset + page_mask) & ~page_mask, to = (offset + length) & ~page_mask;
+    if (to > from) madvise(static_cast<u8 *>(map_base) + from, static_cast<size_t>(to - from), MADV_DONTNEED);
+#endif
+}
+
 void simplebuf8::release()
 {
     if (map_base) {

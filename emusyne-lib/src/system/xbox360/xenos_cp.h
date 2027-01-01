@@ -102,6 +102,11 @@ struct core {
     // The disc's image, mapped, while it is in the drive; disc_moves the same for it.
     std::span<const u8> disc_image;
     std::mutex disc_moves;
+    // The look through the disc for programs (the host renderer's) has done with these bytes of the image: the machine lets the
+    // mapping's pages go, which the look had brought into memory (an 8.3 GB disc: 5.4 GB of them at its end, 3.3 GB still there
+    // three minutes into play, on a computer with 14.5 GB that had to compress other memory for them). The game's own reads bring
+    // back what they need. Called with disc_moves held; not set without a disc.
+    std::function<void(u64 from, u64 bytes)> disc_looked;
     // Stops those threads: the machine calls it before it goes (core::~core), as an app quitting lets its machine go before the host
     // renderer, whose look for programs then read RAM that was gone (a crash at the exit, 2026-12-30).
     std::function<void()> stop_readers;

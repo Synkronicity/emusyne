@@ -15,6 +15,9 @@ struct simplebuf8 {
     bool map_file(const char *path, bool writable, bool exclusive, std::string &error);
     bool map_file(const char *path, u64 offset, u64 length, bool writable, bool exclusive, std::string &error);
     bool flush(u64 offset, u64 length);
+    // A file mapping's bytes from offset on are not needed for now (the whole pages among them): they leave the process's
+    // memory and come back from the file, or the system's cache of it, at the next read. Nothing where this is no mapping.
+    void forget(u64 offset, u64 length) const;
     void release();
     void steal(simplebuf8 &o);
     [[nodiscard]] bool is_mapped() const { return map_base != nullptr; }
