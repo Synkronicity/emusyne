@@ -2,9 +2,11 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <SDL3/SDL.h>
 #include "helpers/int.h"
 #include "raw_disc_source.h"
@@ -22,6 +24,8 @@ std::atomic<bool> told_to_end{false};
 namespace {
 // Held until the disks are let go too: the last holder closes a disk.
 std::mutex saving;
+std::mutex marking;
+std::string mark;
 void save_disks(const char *why) {
     const std::lock_guard<std::mutex> alone(saving);
     const auto began = std::chrono::steady_clock::now();
@@ -30,7 +34,16 @@ void save_disks(const char *why) {
     std::fprintf(stderr, "[gui] %s: %u of %u disks saved in %.0f ms\n", why, saved.disks - saved.failed, saved.disks,
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count());
     std::fflush(stderr);
+    if (saved.failed) return;
+    const std::lock_guard<std::mutex> hold(marking);
+    std::error_code ignored;
+    if (!mark.empty()) std::filesystem::remove(mark, ignored);
 }
+}
+
+void remove_once_saved(std::string path) {
+    const std::lock_guard<std::mutex> hold(marking);
+    mark = std::move(path);
 }
 
 void wait_for_saving() { const std::lock_guard<std::mutex> done(saving); }
