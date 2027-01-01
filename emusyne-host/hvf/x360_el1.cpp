@@ -46,6 +46,7 @@ extern "C" const IMAGE_DOS_HEADER __ImageBase;
 #include <pthread.h>
 #include <sched.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 // The linker's symbols at this image's start and end.
 extern "C" const char __executable_start, _end;
@@ -568,9 +569,23 @@ void clock_priority() {
     const char *const asked = test_env("XBOX360_CLOCK_RT"), *const gpu = test_env("XBOX360_GPU_THREAD");
     if ((asked && asked[0] == '0') || (gpu && gpu[0] == '0')) return;
 #if defined(EMUSYNE_HAS_KVM)
-    // Real time where the system lets this process have it (RLIMIT_RTPRIO); as the others where not.
+    // Real time where the system lets this process have it (RLIMIT_RTPRIO).
     const sched_param first{.sched_priority = 1};
-    (void)pthread_setschedparam(pthread_self(), SCHED_RR, &first);
+    if (pthread_setschedparam(pthread_self(), SCHED_RR, &first) == 0) return;
+    // Where it does not (a Steam Deck's limit is 0): the shortest slice asked of the fair scheduler (EEVDF's request, Linux
+    // 6.12 on; an error before, ignored), which gives a thread that has slept the earliest deadline among those that run and
+    // lets it take a core from one of them as it wakes. Without it, in a game that keeps every core busy (Red Dead
+    // Redemption) one wake in a hundred came 1 to 3 ms late, and the vertical blanks with them.
+    struct {
+        uint32_t size, policy;
+        uint64_t flags;
+        int32_t nice;
+        uint32_t priority;
+        uint64_t runtime, deadline, period;
+        uint32_t util_min, util_max;
+    } attr{};
+    attr.size = sizeof attr, attr.policy = SCHED_OTHER, attr.runtime = 100'000; // (ns: the least it takes)
+    (void)syscall(SYS_sched_setattr, 0, &attr, 0);
 #elif !defined(__APPLE__)
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
 #else

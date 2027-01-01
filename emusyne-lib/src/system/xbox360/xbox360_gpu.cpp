@@ -144,12 +144,16 @@ bool core::crtc_lines(u64 &lines, u64 &first_active, u64 &blank_start) const {
 // Its interrupt where D1MODE_INT_MASK bit 4. The 1888 kernel's graphics DPC (0x8009DB88) starts
 // each processor's system time slice from it (0x8005E8A0). Both are taken at the end of the slice
 // they fall in (1024 cycles; a parallel quantum, 65,536): the board asks at display_due.
-bool core::display_events(u64 now, char *why, size_t why_size) {
-    clock = now;
+bool core::display_events(u64 now, char *why, size_t why_size, bool ahead) {
+    if (!ahead) clock = now;
     // The events under the display's lock; their interrupts raised after it is let go.
     bool vblank_raise = false, vline_raise = false, blank = false;
     {
         const display_hold hold(*this);
+        // The display's time does not go back: after an event sent ahead (at the host clock's time) the timeline's own
+        // time is still behind it, and an earlier `now` read as a frame's wrap sent that vertical blank a second time
+        // (a display register's write, the handler's acknowledge, asks for a look at once: display_write's display_due).
+        now = std::max({now, vblank_checked, vline_checked});
         u64 lines = 0, first = 0, blank_start = 0;
         const bool mode = crtc_lines(lines, first, blank_start);
         if (!frame_num) return true;
@@ -188,7 +192,7 @@ bool core::display_events(u64 now, char *why, size_t why_size) {
         return graphics_interrupt(machine, why, why_size);
     };
     // The host GPU's device lost: the machine stops, at a vertical blank, with the renderer's word for it.
-    if (blank && cp.renderer.lost && cp.renderer.lost(cp.renderer.context, why, why_size)) return false;
+    if (blank && !ahead && cp.renderer.lost && cp.renderer.lost(cp.renderer.context, why, why_size)) return false;
     if (vblank_raise && !raise("vertical blank")) return false;
     if (vline_raise && !raise("line compare")) return false;
     return true;
@@ -561,7 +565,8 @@ void core::frame_rate_from_mode() {
 
 void core::set_frame_period(u64 num, u64 den) {
     if (num == frame_num && den == frame_den) return;
-    const u64 now = clock.load(std::memory_order_relaxed);
+    // (Not before the display's last look: an event sent ahead has the checked times past the clock, display_events.)
+    const u64 now = std::max({clock.load(std::memory_order_relaxed), vblank_checked, vline_checked});
     frame_num = num;
     frame_den = den;
     frame_origin = now;
@@ -601,7 +606,7 @@ bool core::display_write(u32 offset, u32 value, char *why, size_t why_size) {
     if (offset == VLINE_STATUS && (std::byteswap(value) & 0x10)) vline_occurred = false;
     // The line compare compared from here on; a change of the timing or the line looked at
     // again at once.
-    if (offset == VLINE_START_END) vline_checked = clock;
+    if (offset == VLINE_START_END) vline_checked = std::max<u64>(clock, vline_checked);
     if (offset == H_TOTAL || offset == V_TOTAL) frame_rate_from_mode();
     display_due.store(clock.load());
     if (offset < 0x6480 || offset > 0x64a0)

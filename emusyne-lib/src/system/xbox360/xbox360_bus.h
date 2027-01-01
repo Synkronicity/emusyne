@@ -185,7 +185,9 @@ struct core final : jsm_system {
     bool gpu_thread{};
     [[nodiscard]] u32 gpu_host() const { return gpu_thread ? GPUT : DEVICE; }
     int gpu_loop();
-    bool clock_display();
+    // `ahead`: at the host clock's time with the timeline behind it, its thread waiting for the machine's lock (device_timeline_step).
+    bool clock_display(bool ahead = false);
+    u64 blanks_ahead{};
     // A flip: the primary surface's address written (by whom: a guest thread, or the command processor), or a resolve into
     // the surface shown. XBOX360_FLIP_LOG=from,to (frames): each printed with its place in the display's frame.
     void note_flip(u32 address, bool changed, bool resolve);
@@ -240,6 +242,20 @@ struct core final : jsm_system {
     } late_ms, late_blank, late_rise, late_lock; // and why: its thread awake that late, or waiting so long for the machine's lock
     std::array<std::atomic<u64>, 3> pause_stages{}; // settle_kept_now's ticks: its pages waited for, the GPU's lock, the release
     std::array<u64, THREADS + 2> late_lock_owner{}; // over 1 ms, who held it (the last, none or no guest thread)
+    // XBOX360_VBLANK_LOG=2: what the device thread did before a vertical blank that went out late (host counter ticks): when it
+    // was asked to wake, when its step before ended its other work (and began it), when it rose, when it had the machine's lock,
+    // and who held that.
+    struct blank_trail {
+        u64 asked{}, tail_from{}, tail_to{}, rose{}, got{};
+        u64 tail_parts[3]{}; // after its late interrupts, its round's waits, the audio
+        u64 step_marks[5]{}; // advance_machine: begun, after the disc's data, the drives' held transfers, their interrupts, the millisecond's work
+        bool on{};
+        u64 ahead_seen{}, ahead_done{}, ahead_due{}; // the wait for the lock: when a display event was first due, when sending it returned, the due time it saw
+        u64 ahead_blanks{};
+        u64 owner_pc{};      // (XBOX360_LOCK_PROFILE=1: where the holder took the lock)
+        int owner{-1};
+        u32 owner_where{};
+    } blank_trail_now;
     std::array<free_bell, HOST_THREADS> free_bells;
     // Bumped as each thread enters and leaves a chunk: odd while it may be inside a block.
     std::array<std::atomic<u32>, THREADS> free_seq{};
@@ -788,6 +804,22 @@ struct core final : jsm_system {
             owner.store(self, std::memory_order_relaxed);
             depth = 1;
         }
+        // lock(), with `waiting` called over and over while another thread has it (the timeline's thread: what cannot wait
+        // for the lock goes out from there).
+        template <typename F> void lock_while(F &&waiting) {
+            const void *self = me();
+            if (owner.load(std::memory_order_relaxed) == self) {
+                ++depth;
+                return;
+            }
+            const u32 ticket = next.fetch_add(1, std::memory_order_relaxed);
+            while (serving.load(std::memory_order_acquire) != ticket) {
+                waiting();
+                emu_cpu_relax();
+            }
+            owner.store(self, std::memory_order_relaxed);
+            depth = 1;
+        }
         // The lock where nobody holds it or waits for it: true where taken.
         bool try_lock() {
             const void *self = me();
@@ -812,9 +844,11 @@ struct core final : jsm_system {
     struct machine_guard {
         core &m;
         const bool locked;
-        explicit machine_guard(core &machine) : m(machine), locked(machine.threaded) {
+        explicit machine_guard(core &machine) : machine_guard(machine, [] {}) {}
+        // (`waiting`: machine_lock::lock_while's.)
+        template <typename F> machine_guard(core &machine, F &&waiting) : m(machine), locked(machine.threaded) {
             if (locked) {
-                m.machine_mutex.lock();
+                m.machine_mutex.lock_while(waiting);
                 m.mutex_owner.store(tls_cpu ? static_cast<int>(tls_cpu->regs.pir) : 9, std::memory_order_relaxed);
                 if (machine_lock::profile && m.machine_mutex.depth == 1) {
                     u64 pc;
