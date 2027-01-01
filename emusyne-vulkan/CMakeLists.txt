@@ -504,11 +504,18 @@ if(_xenos_renderer)
         src/render/xenos_shader_interp.cpp
         src/render/xenos_shader_interp.h
         src/render/xenos_renderer_vk.cpp
+        src/render/xenos_shader_modules_vk.cpp
+        src/render/xenos_dumps_vk.cpp
         src/render/xenos_renderer_vk.h
+        src/render/xenos_renderer_internal.h
         src/render/xenos_host_renderer_vk.cpp
         src/render/xenos_host_renderer_vk.h
         src/render/xenos_replay_vk.cpp
         src/render/xenos_shader_pack_vk.cpp
+        src/render/xenos_shader_pack_vk.h
+        src/render/xenos_compile_threads_vk.cpp
+        src/render/xenos_pack_draws_vk.cpp
+        src/render/xenos_found_ahead_vk.cpp
         src/render/xenos_display_vk.cpp
         src/render/xenos_replay_vk.h)
 endif()

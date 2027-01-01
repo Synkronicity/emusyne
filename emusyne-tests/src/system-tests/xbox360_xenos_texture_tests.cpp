@@ -1,4 +1,4 @@
-// Xenos's DXT textures (system/xbox360/xenos_texture.h) decoded from blocks built here, each texel
+// Xenos's DXT textures (system/xbox360/gpu/xenos_texture.h) decoded from blocks built here, each texel
 // known: DXT1's four-colour and three-colour blocks, DXT3's explicit alpha, DXT5's eight- and
 // six-alpha blocks, every endian mode, and a tiled texture whose blocks each carry their own
 // colour (so a block decoded from the wrong place shows).
@@ -9,9 +9,9 @@
 #include <utility>
 #include <vector>
 
-#include "system/xbox360/xenos_draw.h"
-#include "system/xbox360/xenos_texture.h"
-#include "system/xbox360/xenos_tiling.h"
+#include "system/xbox360/gpu/xenos_draw.h"
+#include "system/xbox360/gpu/xenos_texture.h"
+#include "system/xbox360/gpu/xenos_tiling.h"
 
 using namespace XBOX360::XENOS;
 

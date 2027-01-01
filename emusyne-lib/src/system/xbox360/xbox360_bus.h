@@ -36,7 +36,7 @@
 #include "xbox360_xma.h"
 #include "xbox360_bar_registers.h"
 #include "xbox360_ethernet.h"
-#include "xbox360_gpu.h"
+#include "gpu/xbox360_gpu.h"
 #include "xbox360_iic.h"
 #include "xbox360_sata.h"
 #include "xbox360_pci.h"

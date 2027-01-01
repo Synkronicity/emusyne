@@ -27,6 +27,7 @@ void engine::check_code() {
     }
 }
 
+// A hot block's compile queued: its inputs copied, so the job shares no lifetime with the block.
 void engine::enqueue(core &c, block *b, u64 store_key, jit::region::found around, bool region, u64 enter) {
     note_traced(b->physical >> 12);
     const u64 asked = jobs_told() ? steady_ns() : 0;

@@ -1,4 +1,4 @@
-// Xenos's command processor (system/xbox360/xenos_cp.h), set up as the 1888 kernel sets it (a 32 KB
+// Xenos's command processor (system/xbox360/gpu/xenos_cp.h), set up as the 1888 kernel sets it (a 32 KB
 // ring, the read pointer written back with swap mode 2, the micro-engine released) and fed PM4
 // packets as Direct3D writes them: register writes, an indirect buffer, MEM_WRITE, scratch
 // writeback, a coherency request, and a WAIT_REG_MEM that holds the ring until memory changes.
@@ -8,8 +8,8 @@
 #include <string>
 #include <vector>
 
-#include "system/xbox360/xenos_cp.h"
-#include "system/xbox360/xenos_dump.h"
+#include "system/xbox360/gpu/xenos_cp.h"
+#include "system/xbox360/gpu/xenos_dump.h"
 
 namespace {
 

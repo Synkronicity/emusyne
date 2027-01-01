@@ -1,4 +1,4 @@
-// The Xenos GPU's display line counter and viewport size (system/xbox360/xbox360_gpu.h), as the 1888
+// The Xenos GPU's display line counter and viewport size (system/xbox360/gpu/xbox360_gpu.h), as the 1888
 // kernel's vertical blank wait (0x80093F00) reads them: the viewport size 0 before written, the line
 // counter derived from the time in the frame over the programmed vertical total, refused with none.
 // Values are given as the registers hold them (the CPU's view swapped).
@@ -6,7 +6,7 @@
 #include <bit>
 #include <cstdio>
 
-#include "system/xbox360/xbox360_gpu.h"
+#include "system/xbox360/gpu/xbox360_gpu.h"
 
 namespace {
 

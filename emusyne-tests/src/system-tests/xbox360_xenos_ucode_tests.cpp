@@ -1,4 +1,4 @@
-// Xenos microcode parsed (system/xbox360/xenos_ucode.h) and the tiled layout (xenos_tiling.h): the
+// Xenos microcode parsed (system/xbox360/gpu/xenos_ucode.h) and the tiled layout (xenos_tiling.h): the
 // 1888 kernel's EDRAM training shaders (its test pattern's vertex and pixel shaders, its resolve's
 // vertex shader, as its ring loads them), what the parse refuses, and the tiled offsets covering a
 // macro tile once each.
@@ -13,10 +13,10 @@
 #include <cstring>
 #include <limits>
 
-#include "system/xbox360/xenos_draw.h"
-#include "system/xbox360/xenos_export.h"
-#include "system/xbox360/xenos_tiling.h"
-#include "system/xbox360/xenos_ucode.h"
+#include "system/xbox360/gpu/xenos_draw.h"
+#include "system/xbox360/gpu/xenos_export.h"
+#include "system/xbox360/gpu/xenos_tiling.h"
+#include "system/xbox360/gpu/xenos_ucode.h"
 
 namespace {
 

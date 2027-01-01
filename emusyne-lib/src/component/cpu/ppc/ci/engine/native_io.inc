@@ -1,9 +1,9 @@
-// The JIT's device access (jit::layout::io_access): h_io_load's and h_io_store's work, called from
-// native code with the guest registers in memory. 1 where it completed; 0 where the translation
-// faulted or the machine refused it, the instruction then left to the interpreter.
 // The JIT's free running mftb (jit::layout::read_tb): the machine's live time base.
 u64 jit_read_tb(core *cpu) { return cpu->read_tb(); }
 
+// The JIT's device access (jit::layout::io_access): h_io_load's and h_io_store's work, called from
+// native code with the guest registers in memory. 1 where it completed; 0 where the translation
+// faulted or the machine refused it, the instruction then left to the interpreter.
 u32 jit_io_access(core *cpu, run_state *rs, u64 shape) {
     const u32 rd = (shape >> 16) & 31, ra = (shape >> 21) & 31, rb = (shape >> 26) & 31, size = (shape >> 31) & 15;
     const bool sign = shape >> 35 & 1, rev = shape >> 36 & 1, store = shape >> 37 & 1, indexed = shape >> 38 & 1,

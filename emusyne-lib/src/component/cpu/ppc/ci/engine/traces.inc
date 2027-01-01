@@ -1,4 +1,3 @@
-// A hot block's compile queued: its inputs copied, so the job shares no lifetime with the block.
 std::vector<u64> engine::static_exits(const jit::trace &t, bool sf) {
     const auto wrap = [&](u64 v) { return sf ? v : (v & 0xffffffffull); };
     std::vector<u64> exits;
