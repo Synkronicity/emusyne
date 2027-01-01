@@ -10,6 +10,7 @@
 #include <thread>
 
 #include "application.h"
+#include "exit_signals.h"
 #include "helpers/fatx/xbox360_content.h"
 #include "helpers/hardware_session.h"
 #include "imgui.h"
@@ -303,6 +304,7 @@ void imgui_emusyne_app::protect_x360_saves(const std::string &drive, const std::
     fs::create_directories(root, ec);
     const std::string mark = running_mark(root, title).string();
     if (qcow2_host::save_file(mark, {reinterpret_cast<const u8 *>(started), std::char_traits<char>::length(started)}, error)) x360_saves_mark = mark;
+    exit_signals::remove_once_saved(x360_saves_mark);
 }
 
 // While the machine runs: once its drive's games partition was written and has been left alone for a moment, what changed is copied,
@@ -359,6 +361,7 @@ void imgui_emusyne_app::end_x360_saves_run() {
     x360_saves_on = false;
     x360_saves_for = nullptr;
     if (x360_saves_mark.empty()) return;
+    exit_signals::remove_once_saved({});
     std::error_code ec;
     fs::remove(x360_saves_mark, ec);
     x360_saves_mark.clear();
@@ -367,6 +370,6 @@ void imgui_emusyne_app::end_x360_saves_run() {
 void imgui_emusyne_app::poll_x360_saves() {
     if (!x360_saves_on) return;
     if (fsys != x360_saves_for) end_x360_saves_run();
-    else if (machine_stopped_reported) x360_saves_mark.clear(); // stopped by itself: its mark stays
+    else if (machine_stopped_reported) x360_saves_mark.clear(), exit_signals::remove_once_saved({}); // stopped by itself: its mark stays
     else watch_x360_saves();
 }

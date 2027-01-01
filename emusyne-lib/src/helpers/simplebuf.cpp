@@ -228,12 +228,14 @@ bool simplebuf8::map_layout(const disc_layout &layout, std::string &error) {
         const bool same = file != INVALID_HANDLE_VALUE && GetFileSizeEx(file, &size) && static_cast<u64>(size.QuadPart) == f.bytes;
         const HANDLE mapping = same ? CreateFileMappingA(file, nullptr, PAGE_READONLY, 0, 0, nullptr) : nullptr;
         const u64 whole = up(f.bytes, page);
-        ok = mapping && cut(whole) && view3(mapping, nullptr, all + at, 0, static_cast<SIZE_T>(whole), REPLACE_PLACEHOLDER, PAGE_READONLY, nullptr, 0);
+        // The view's size in bytes: one in whole pages, past the file's end, is refused (ERROR_ACCESS_DENIED). It fills its last page.
+        ok = mapping && cut(whole) && view3(mapping, nullptr, all + at, 0, static_cast<SIZE_T>(f.bytes), REPLACE_PLACEHOLDER, PAGE_READONLY, nullptr, 0);
+        const DWORD why = ok ? 0 : GetLastError();
         // (The view keeps the file open.)
         if (mapping) CloseHandle(mapping);
         if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
         if (!ok) {
-            error = f.path + (same ? " could not be mapped" : " cannot be read, or has changed");
+            error = f.path + (same ? " could not be mapped (Windows error " + std::to_string(why) + ")" : std::string(" cannot be read, or has changed"));
             break;
         }
         pieces.push_back({all + at, false});

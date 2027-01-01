@@ -183,6 +183,18 @@ int main(int argc, char **argv) {
     check(sb::restore(data, mine[0], root, now, error) && data.read(A + GAME + "AutoSave0", is) && is == whole_save("Dishonored", 214, 14), "back to the fifteenth: " + error);
     check(of_a()[0].last_written() == 700 && !of_a()[0].whole, "the spoiled one kept too, and known for it");
 
+    // Damaged ones, run after run, do not push out the newest whole one.
+    now += 60;
+    check(back_up() && of_a()[0].whole, "the whole save backed up before a run: " + error);
+    const std::string good = of_a()[0].folder;
+    for (u32 i = 0; i < 12; ++i) {
+        cut[0x50000] = static_cast<u8>(i + 1);
+        put(A + GAME + "AutoSave0", cut, 800 + i);
+        check(back_up() && !of_a()[0].whole, "a damaged one: " + error);
+    }
+    mine = of_a();
+    check(count(sb::moment::before_a_run) == sb::KEPT + 1 && fs::exists(good), "the whole one is still there: " + std::to_string(count(sb::moment::before_a_run)));
+
     // Where no backup can be written it is said, and the drive is untouched.
     { std::ofstream(dir / "file") << "x"; }
     check(!sb::back_up(data, (dir / "file" / "x").string(), now, done, error) && !error.empty(), "no folder for them: said");

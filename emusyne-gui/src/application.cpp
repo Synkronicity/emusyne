@@ -1578,15 +1578,15 @@ void set_xbox_scaling_setting(AppSettings &settings, int value)
 // A game's frame limit, its own setting: the display's (0, as kept: no setting), a frame every vblank at most
 // (1: a title that draws its menus faster than the screen shows them stops at 60 a second), every two (2: one
 // that swings between 60 and 30 holds a steady 30), or none (3).
-int xbox_frame_limit_setting(AppSettings &settings, const std::string &game_id)
+int xbox_frame_limit_setting(AppSettings &settings, jsm::systems which, const std::string &game_id)
 {
-    const char *core_key = AppSettings::sys_to_core_key(jsm::systems::XBOX);
+    const char *core_key = AppSettings::sys_to_core_key(which);
     if (!core_key || game_id.empty()) return 0;
     return std::clamp(settings.get_game_video_option(core_key, game_id.c_str(), "frame_limit"), 0, 3);
 }
-void set_xbox_frame_limit_setting(AppSettings &settings, const std::string &game_id, int value)
+void set_xbox_frame_limit_setting(AppSettings &settings, jsm::systems which, const std::string &game_id, int value)
 {
-    const char *core_key = AppSettings::sys_to_core_key(jsm::systems::XBOX);
+    const char *core_key = AppSettings::sys_to_core_key(which);
     if (!core_key || game_id.empty()) return;
     if (value <= 0) settings.clear_game_video_option(core_key, game_id.c_str(), "frame_limit");
     else settings.set_game_video_option(core_key, game_id.c_str(), "frame_limit", std::min(value, 3));
@@ -1607,9 +1607,9 @@ int xbox_display_frame_limit(double machine_fps)
     const int whole = int(vblanks + 0.5);
     return whole >= 2 && whole <= 4 && std::abs(vblanks - whole) <= 0.03 * whole ? whole : 0;
 }
-int xbox_frame_limit_vblanks(AppSettings &settings, const std::string &game_id, double machine_fps)
+int xbox_frame_limit_vblanks(AppSettings &settings, jsm::systems which, const std::string &game_id, double machine_fps)
 {
-    const int choice = xbox_frame_limit_setting(settings, game_id);
+    const int choice = xbox_frame_limit_setting(settings, which, game_id);
     return choice == 0 ? xbox_display_frame_limit(machine_fps) : choice == 3 ? -1 : choice;
 }
 int xbox_title_pictures_a_vblank([[maybe_unused]] const full_system *fsys)
@@ -1618,7 +1618,22 @@ int xbox_title_pictures_a_vblank([[maybe_unused]] const full_system *fsys)
     if (fsys && fsys->sys && fsys->sys->kind == jsm::systems::XBOX)
         return static_cast<int>(static_cast<const XBOX::core *>(fsys->sys)->title_pictures_a_vblank.load(std::memory_order_relaxed));
 #endif
+#if EMUSYNE_HAS_CORE(xbox360)
+    if (fsys && fsys->sys && fsys->sys->kind == jsm::systems::XBOX360)
+        return static_cast<int>(static_cast<const XBOX360::core *>(fsys->sys)->title_pictures_a_vblank.load(std::memory_order_relaxed));
+#endif
     return 0;
+}
+bool x360_game_never_flips([[maybe_unused]] const full_system *fsys)
+{
+#if EMUSYNE_HAS_CORE(xbox360)
+    if (fsys && fsys->sys && fsys->sys->kind == jsm::systems::XBOX360) {
+        const auto &x360 = *static_cast<const XBOX360::core *>(fsys->sys);
+        return x360.title_pictures_a_vblank.load(std::memory_order_relaxed) ||
+               x360.xenos_gpu.cp.front_resolves.load(std::memory_order_relaxed) > x360.perf_flips.load(std::memory_order_relaxed);
+    }
+#endif
+    return false;
 }
 std::string xbox_frame_limit_name(int value, double machine_fps, int title_pictures)
 {
@@ -1686,7 +1701,7 @@ std::string xbox_tiny_targets_name(AppSettings &settings, int value)
 static float g_play_pixels_per_frame_pixel = 1.0f;
 // The game image's height in its own pixels, as the window last drew it (0: not drawn yet).
 static float g_play_frame_height = 0.0f;
-// The running Xbox game's settings id (full_system::game_settings_id, which reads the disc's path), made again
+// The running Xbox or Xbox 360 game's settings id (full_system::game_settings_id, which reads the disc's path), made again
 // only when the system or its disc title changes.
 [[maybe_unused]] static const std::string &xbox_game_id(full_system *fsys)
 {
@@ -1697,6 +1712,9 @@ static float g_play_frame_height = 0.0f;
     u32 title = 0;
 #if EMUSYNE_HAS_CORE(xbox)
     if (sys && fsys->sys->kind == jsm::systems::XBOX) title = static_cast<const XBOX::core *>(fsys->sys)->disc_title;
+#endif
+#if EMUSYNE_HAS_CORE(xbox360)
+    if (sys && fsys->sys->kind == jsm::systems::XBOX360) title = static_cast<const XBOX360::core *>(fsys->sys)->disc_title_id;
 #endif
     if (sys != for_sys || title != for_title) {
         id = sys ? fsys->game_settings_id() : std::string();
@@ -3024,7 +3042,7 @@ void imgui_emusyne_app::follow_xbox_render_scale()
     u32 frame_limit = 0;
     if (fsys && fsys->sys && fsys->sys->kind == jsm::systems::XBOX) {
         auto &xbox = *static_cast<XBOX::core *>(fsys->sys);
-        xbox.frame_limit.store(xbox_frame_limit_vblanks(settings, xbox_game_id(fsys),
+        xbox.frame_limit.store(xbox_frame_limit_vblanks(settings, jsm::systems::XBOX, xbox_game_id(fsys),
                                                         fsys->output.display ? fsys->output.display->fps : 0.0),
                                std::memory_order_relaxed);
         frame_limit = xbox.held_frame_limit();
@@ -20994,6 +21012,10 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                 if (fsys->sys->kind == jsm::systems::XBOX)
                     pace |= i64(static_cast<XBOX::core *>(fsys->sys)->held_frame_limit() + 1) << 16;
 #endif
+#if EMUSYNE_HAS_CORE(xbox360)
+                if (fsys->sys->kind == jsm::systems::XBOX360)
+                    pace |= i64(static_cast<XBOX360::core *>(fsys->sys)->held_frame_limit() + 1) << 16;
+#endif
             }
             if (pace != pace_seen) {
                 if (pace_seen >= 0) fsys->restart_fps_average();
@@ -22626,6 +22648,8 @@ static int vulkan_main(imgui_emusyne_app &app) {
 #if defined(__ANDROID__)
     bool surface_stale = false;
 #endif
+    bool gpu_behind = false; // the window's own drawing waited past its time: behind a game's that fills the GPU
+    u32 drawn_in_time = 0;   // frames in a row, since, that would not have
     auto take_image = [&] {
 #if defined(__ANDROID__)
         if (surface_stale) {
@@ -22754,8 +22778,13 @@ static int vulkan_main(imgui_emusyne_app &app) {
         }
 #endif
 #if EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN)
-        if (app.fsys && app.fsys->sys && app.which == jsm::systems::XBOX360)
-            static_cast<XBOX360::core *>(app.fsys->sys)->display_follows.store(app.vrr_display, std::memory_order_relaxed);
+        if (app.fsys && app.fsys->sys && app.which == jsm::systems::XBOX360) {
+            auto &x360 = *static_cast<XBOX360::core *>(app.fsys->sys);
+            x360.display_follows.store(app.vrr_display, std::memory_order_relaxed);
+            x360.frame_limit.store(xbox_frame_limit_vblanks(app.settings, jsm::systems::XBOX360, xbox_game_id(app.fsys),
+                                                            app.fsys->output.display ? app.fsys->output.display->fps : 0.0),
+                                   std::memory_order_relaxed);
+        }
 #endif
         paced_refresh = paces_to_refresh ? refresh_after(frame_work_ns + 500'000 + present_lead_ns) : 0;
         app.host_display_due_by = 0;
@@ -23123,7 +23152,9 @@ static int vulkan_main(imgui_emusyne_app &app) {
         // has no GPU work of its own to wait behind.
         VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
         si.commandBufferCount = 1; si.pCommandBuffers = &cb;
-        if (!paced_refresh) { si.signalSemaphoreCount = 1; si.pSignalSemaphores = &render_done[img]; }
+        // (Or the display waits for it: a GPU that a game keeps full for longer than a refresh.)
+        const bool display_waits = !paced_refresh || gpu_behind;
+        if (display_waits) { si.signalSemaphoreCount = 1; si.pSignalSemaphores = &render_done[img]; }
         {
             jsm::waiting w("the window's frame (vkQueueSubmit)");
             vkQueueSubmit(vk.queue, 1, &si, in_flight[frame]);
@@ -23159,14 +23190,24 @@ static int vulkan_main(imgui_emusyne_app &app) {
             sleep_before_refresh(paced_refresh, present_lead_ns);
             const u64 woke = SDL_GetTicksNS();
             _pr0 += woke - slept;
-            if (vkGetFenceStatus(vk.device, in_flight[frame]) != VK_SUCCESS) {
+            const bool drawn = vkGetFenceStatus(vk.device, in_flight[frame]) == VK_SUCCESS;
+            if (display_waits) {
+                late_ns = 0;
+                // Back to waiting here once the frames have been drawn by now for half a second.
+                if (!drawn) drawn_in_time = 0;
+                else if (++drawn_in_time >= 30) gpu_behind = false;
+            } else if (!drawn) {
                 vkWaitForFences(vk.device, 1, &in_flight[frame], VK_TRUE, UINT64_MAX);
                 late_ns += SDL_GetTicksNS() - woke;
+#if defined(__linux__) && !defined(__ANDROID__)
+                // One frame at a time, each behind all the game has at the GPU, showed 8 of Hydro Thunder Hurricane's 76 pictures a
+                // second on a Steam Deck. From here on two overlap, and the compositor takes each as it is drawn.
+                if (SDL_GetTicksNS() - woke > 6'000'000) gpu_behind = true, drawn_in_time = 0;
+#endif
             }
             if (!g_vsync_virtual.load(std::memory_order_relaxed)) gpu_margin_ns = std::min<u64>(gpu_margin_ns + late_ns, 12'000'000);
-        } else {
-            pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &render_done[img];
         }
+        if (display_waits) { pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &render_done[img]; }
         VkPresentTimeGOOGLE present_time{};
         VkPresentTimesInfoGOOGLE present_times = { VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE };
         if (vk.display_timing && (present_log || g_graph_wants_presents)) {

@@ -215,6 +215,7 @@ u32 core::finish_frame() {
     run_to = 0;
     ++frames;
     xenos_gpu.cp.frame.store(frames, std::memory_order_relaxed);
+    xenos_gpu.cp.picture_blanks.store(held_frame_limit(), std::memory_order_relaxed);
     if (xenos_gpu.cp.dumper) xenos_gpu.cp.dumper->frame_ended(frames);
     // XBOX360_RAM_DUMP_AT=trigger,path (a debugging aid): once the trigger file appears, RAM as this frame's end
     // leaves it written to path (once): a frame a watcher picks from the stills, the guest's and resolves' bytes.

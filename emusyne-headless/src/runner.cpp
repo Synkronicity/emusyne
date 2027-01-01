@@ -801,6 +801,9 @@ i32 run_game(const run_config &input_config)
         static_cast<XBOX::core *>(sys)->frame_limit.store(
             run_option_value(cfg, "frame_limit_from", 0) > 0 ? -1 : run_option_value(cfg, "frame_limit", 0));
 #endif
+#if EMUSYNE_HAS_CORE(xbox360)
+    if (cfg.kind == jsm::XBOX360) static_cast<XBOX360::core *>(sys)->frame_limit.store(run_option_value(cfg, "frame_limit", 0));
+#endif
 #endif
 #if EMUSYNE_HAS_CORE(dreamcast)
     if (cfg.el1 && cfg.kind == jsm::DREAMCAST && !el1::install_dc_memory(*static_cast<DREAMCAST::core *>(sys))) {
