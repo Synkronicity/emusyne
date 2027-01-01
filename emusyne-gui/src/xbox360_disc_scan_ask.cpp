@@ -97,7 +97,7 @@ bool imgui_emusyne_app::x360_disc_scan_holds_start() {
         x360_disc_scan_asking = true;
         show_app_notice("Shaders on the disc",
                         "Would you like to scan the disc for shaders?\n\nThis will take many extra minutes, but may reduce shader "
-                        "stutter.\n\nUpdates and DLC in the games list changes this later.",
+                        "stutter.\n\nUpdates and DLC in the game's menu changes this later.",
                         {"Yes, scan the disc", "No"}, [this](int chosen) {
                             x360_disc_scan_asking = false;
                             if (x360_disc_scan_title) set_x360_disc_scan_answer(x360_disc_scan_title, chosen == 0);
