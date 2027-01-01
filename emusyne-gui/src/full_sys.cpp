@@ -438,7 +438,10 @@ static u32 mfs_add_path(multi_file_set *ROMs, const char *path, bool is_folder, 
 
     ROMs->clear();
 
-    // A folder in the Xbox's DVD drive: its songs as an audio CD.
+    // A game's files in a folder, by the folder or its program, are its disc; another folder in the Xbox's DVD drive
+    // is its songs as an audio CD.
+    if ((which == jsm::systems::XBOX || which == jsm::systems::XBOX360) && !game_files_folder(path).empty())
+        return mfs_add_xiso_path(ROMs, path);
     if (std::error_code ec; which == jsm::systems::XBOX && fs::is_directory(path, ec)) {
         std::string error, note;
         const bool made = audio_cd::from_folder(path, open_song_miniaudio, *ROMs, error, note);
@@ -479,7 +482,7 @@ static u32 mfs_add_path(multi_file_set *ROMs, const char *path, bool is_folder, 
         return mfs_add_ccd_path(ROMs, path);
     // An Xbox game disc shares .iso with every other disc: its XDVDFS descriptor tells them apart.
     u64 partition{}, partition_bytes{};
-    if (str_ends_with_ci(path, ".xiso") || compressed_disc_name(path) || !game_files_folder(path).empty() ||
+    if (str_ends_with_ci(path, ".xiso") || compressed_disc_name(path) ||
         (str_ends_with_ci(path, ".iso") && xiso_game_partition(path, partition, partition_bytes)) ||
         (which == jsm::systems::XBOX && str_ends_with_ci(path, ".iso") && dvd_video_image(path)))
         return mfs_add_xiso_path(ROMs, path);
@@ -1474,8 +1477,9 @@ void full_system::load_current_ROMs()
     if (!selected && construction_request.mode->launch_resources.size() == 1) {
         selected = &construction_request.mode->launch_resources.front();
     }
-    // A folder for an Xbox is a music folder, an audio CD in its DVD drive.
-    if (std::error_code ec; !selected && sys->kind == jsm::systems::XBOX && std::filesystem::is_directory(launch_path, ec))
+    // A folder for an Xbox is a disc in its DVD drive: a game's files or songs (mfs_add_path).
+    if (std::error_code ec; !selected && (sys->kind == jsm::systems::XBOX || sys->kind == jsm::systems::XBOX360) &&
+                            std::filesystem::is_directory(launch_path, ec))
         selected = catalog.find_launch_resource(*construction_request.mode, {"disc"});
     const resource_description *selected_resource = selected
         ? catalog.find_resource(selected->device_type_id, selected->resource_id)
