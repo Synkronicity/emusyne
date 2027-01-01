@@ -791,7 +791,7 @@ void core::run_free(u64 budget) {
                 free_wake(DEVICE);
         } else if (ok) ok = gpu_steps();
         free_where[0].store(11, std::memory_order_relaxed);
-        if (audio_queued.load(std::memory_order_acquire) && host_clock.counter() - audio_queued_at > host_clock.counter_hz / 500) audio_work(true);
+        if (audio_queued.load(std::memory_order_acquire) && host_clock.counter() - audio_queued_at.load(std::memory_order_relaxed) > host_clock.counter_hz / 500) audio_work(AUDIO_BY_TIMELINE);
         free_where[0].store(5, std::memory_order_relaxed);
         free_collect();
         if (debug) free_debug(end);

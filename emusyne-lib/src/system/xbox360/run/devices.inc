@@ -299,7 +299,12 @@ bool core::device_timeline_step(u64 &until) {
     if (blank_trail) blank_trail_now.tail_parts[1] = host_clock.counter();
     until = std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire) >= end ? 0 : std::max<u64>(rt_counter_at(event), 1);
     free_where[DEVICE].store(11, std::memory_order_relaxed);
-    if (audio_queued.load(std::memory_order_acquire) && host_clock.counter() - audio_queued_at > host_clock.counter_hz / 500) audio_work(true);
+    if (audio_queued.load(std::memory_order_acquire) && host_clock.counter() - audio_queued_at.load(std::memory_order_relaxed) > host_clock.counter_hz / 500) {
+        // XBOX360_AUDIO_ON_CLOCK=1 (a test switch): here, as it was.
+        static const bool on_clock = test_env("XBOX360_AUDIO_ON_CLOCK") && test_env("XBOX360_AUDIO_ON_CLOCK")[0] == '1';
+        if (!helper_thread || on_clock) audio_work(AUDIO_BY_TIMELINE);
+        else if (compile_thread) ask_for_audio();
+    }
     if (blank_trail) blank_trail_now.tail_parts[2] = host_clock.counter();
     free_where[DEVICE].store(5, std::memory_order_relaxed);
     free_collect();
@@ -522,24 +527,49 @@ bool core::advance_machine(u64 step) {
 // the audio's interrupt where it rises (the interrupt controller's lock; a suspended thread's wake
 // waits for the timeline without the machine's).
 void core::audio_service(u64 now) {
+    std::array<u64, 5> at{host_clock.counter()};
     {
         const xma_guard held(*this);
+        at[1] = host_clock.counter();
         if (u32 contexts; xma.peek(0x0, contexts)) xmad.service(ram, RAM_SIZE, contexts, now);
     }
+    at[2] = host_clock.counter();
     const audio_guard held(*this);
+    at[3] = host_clock.counter();
     const u32 before[2] = {audio.engines[0].control, audio.engines[1].control};
     audio.advance(now, audio_memory());
     audio_publish();
     const bool raised = audio_interrupt();
     if (raised || before[0] != audio.engines[0].control || before[1] != audio.engines[1].control) audio_note('p', 0, 0, raised);
+    at[4] = host_clock.counter();
+    if (at[4] - at[0] > std::accumulate(audio_longest.begin(), audio_longest.end(), u64{0}))
+        for (u32 k = 0; k < 4; ++k) audio_longest[k] = at[k + 1] - at[k];
+    if (const u64 queued = audio_queued_at.load(std::memory_order_relaxed); queued && free_running.load(std::memory_order_acquire))
+        late_audio.note(static_cast<u64>(static_cast<double>(at[0] - std::min(at[0], queued)) * 3.2e9 / static_cast<double>(host_clock.counter_hz)), frames);
 }
 
 // Free running, the timeline's millisecond: the audio owed up to `now`, a job queued where none is.
 void core::queue_audio(u64 now) {
+    // XBOX360_TEST_HELPER_BUSY=ms: a test: once a second the helper stands still that long, with the decoder's lock.
+    static const u64 stand_ms = test_env("XBOX360_TEST_HELPER_BUSY") ? std::strtoull(test_env("XBOX360_TEST_HELPER_BUSY"), nullptr, 10) : 0;
+    if (stand_ms && now / CLOCK_PERIOD % 1000 == 0)
+        submit_shared([this] {
+            const xma_guard held(*this);
+            for (const u64 until = host_clock.counter() + host_clock.counter_hz * stand_ms / 1000; host_clock.counter() < until;) emu_cpu_relax();
+        });
     audio_owed.store(now, std::memory_order_release);
     if (audio_queued.exchange(true, std::memory_order_acq_rel)) return;
-    audio_queued_at = host_clock.counter();
+    audio_queued_at.store(host_clock.counter(), std::memory_order_relaxed);
     submit_shared([this] { audio_work(); });
+}
+
+// The audio's millisecond the helper has not taken: asked of the compile thread too, woken where it sleeps (wake_compiler).
+void core::ask_for_audio() {
+    if (audio_asked.exchange(true, std::memory_order_seq_cst)) return;
+    pool.kick.fetch_add(1, std::memory_order_release);
+    if (!g_cpu_workers.start) pool.kick.notify_all();
+    else if (compiler_asleep.load(std::memory_order_seq_cst) && compiler_asleep.exchange(false, std::memory_order_acq_rel))
+        g_cpu_workers.wake(g_cpu_workers.host, COMPILER);
 }
 
 void core::queue_xma() {
@@ -558,10 +588,10 @@ void core::xma_work() {
     }
 }
 
-// The audio's millisecond, claimed: by the queued job on an idle thread, or by thread 0 where none
-// took it (the other then finds it claimed).
-void core::audio_work(bool by_thread0) {
+// The audio's millisecond, claimed: by the queued job, or by who was asked where no thread had taken
+// that (the other then finds it claimed).
+void core::audio_work(audio_server by) {
     if (!audio_queued.exchange(false, std::memory_order_acq_rel)) return;
-    (by_thread0 ? audio_by_thread0 : audio_by_pool).fetch_add(1, std::memory_order_relaxed);
+    audio_by[by].fetch_add(1, std::memory_order_relaxed);
     audio_service(audio_owed.load(std::memory_order_acquire));
 }

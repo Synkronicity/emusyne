@@ -306,6 +306,8 @@ int core::compiler_loop() {
             ci.collect_asked_now();
             continue;
         }
+        // The audio's millisecond, where the helper is long at something else (ask_for_audio).
+        if (audio_asked.load(std::memory_order_acquire) && audio_asked.exchange(false, std::memory_order_acq_rel)) audio_work(AUDIO_BY_COMPILER);
         if (ci.work_one()) continue;
         const u32 k = pool.kick.load(std::memory_order_acquire);
         if (pool.quit) return 0;
@@ -313,9 +315,9 @@ int core::compiler_loop() {
             // (Said before the queue is looked at once more, a full barrier between, as wake_compiler queues before it asks.)
             compiler_asleep.store(true, std::memory_order_relaxed);
             std::atomic_thread_fence(std::memory_order_seq_cst);
-            if (!ci.work_waiting() && !ci.collect_waiting()) g_cpu_workers.sleep(g_cpu_workers.host);
+            if (!ci.work_waiting() && !ci.collect_waiting() && !audio_asked.load(std::memory_order_acquire)) g_cpu_workers.sleep(g_cpu_workers.host);
             compiler_asleep.store(false, std::memory_order_relaxed);
-        } else if (!ci.work_waiting() && !ci.collect_waiting()) pool.kick.wait(k, std::memory_order_acquire);
+        } else if (!ci.work_waiting() && !ci.collect_waiting() && !audio_asked.load(std::memory_order_acquire)) pool.kick.wait(k, std::memory_order_acquire);
     }
 }
 
