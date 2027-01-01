@@ -15,6 +15,7 @@ namespace gp {
     inline bool any() { return count() > 0; }
     const char *name();
     const char *name_idx(i32 pad);
+    bool deck_controls_idx(i32 pad); // a Steam Deck's own controls, also behind the virtual controller Steam puts in their place
     // SDL_RumbleGamepad: the low- and high-frequency motors; a duration of 0 runs them until the
     // next call.
     void rumble(i32 pad, f32 low, f32 high, u32 duration_ms);

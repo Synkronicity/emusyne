@@ -187,6 +187,11 @@ const char *name_idx(i32 p) {
     return n ? n : "";
 }
 
+bool deck_controls_idx(i32 p) { // (SDL has the real controller's numbers from Steam)
+    SDL_Gamepad *h = pad_h(p);
+    return h && SDL_GetGamepadVendor(h) == 0x28DE && SDL_GetGamepadProduct(h) == 0x1205;
+}
+
 #if defined(__linux__)
 // The Steam Deck's controller interface: the device's input2.
 static i32 open_deck_controller(i32 flags) {
