@@ -107,6 +107,9 @@ constexpr u32 TF_8 = 2, TF_1_5_5_5 = 3, TF_5_6_5 = 4, TF_6_5_5 = 5, TF_4_4_4_4 =
 // A depth target's words read as a texture (24:8: depth in bits 8-31, stencil 0-7): the depth, 24-bit
 // unsigned normalised or (24:8 float) 20e4, as one red float a texel. The stencil is not read.
 [[nodiscard]] constexpr bool texture_depth(u32 format) { return format == TF_24_8 || format == TF_24_8_FLOAT; }
+// A format whose texels are another's by another name (Xenia's k_8_A 8, k_8_B 9 and k_8_8_8_8_A 14; inferred from the names), as that
+// one; any other as it is.
+[[nodiscard]] constexpr u32 texture_plain_format(u32 format) { return format == 8 || format == 9 ? TF_8 : format == 14 ? TF_8_8_8_8 : format; }
 // The formats uploaded as one 32-bit float a texel (red; green and blue 0, alpha 1).
 [[nodiscard]] constexpr bool texture_float_texels(u32 format) { return format == TF_32_FLOAT || texture_depth(format); }
 
