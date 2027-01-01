@@ -246,10 +246,22 @@ std::vector<guest_patch> make() {
     // pressed disc whose blocks match their hashes (the dump's do: its table checked against its blocks).
     list.push_back({"XGD3 media verification (17559)", "xbox360 XAM",
                     "XAM's XGD3 media verification (17559: 0x81855CD4) reports no failed blocks where the disc cannot "
-                    "authenticate: no security sector in the dump (the owner's decision pending)",
+                    "authenticate: no security sector in the dump (the owner's decision, 2026-12-20)",
                     run(0x81855cc4, std::array<u32, 8>{0x807f0010, 0x81630000, 0x83c3007c, 0x556b0739, 0x41820010, 0x817f000c,
                                                        0x616b0010, 0x917f000c}),
                     {{0x81855cd4, 0x48000010}},
+                    true, true});
+
+    // The disc authenticated again in the 17559 XAM: its loader has the drive authenticate the disc before a disc's title starts
+    // (0x816ADC50), but at the first start since power-on, where it takes the disc as it is. So each later one (the game left for
+    // the dashboard, then Play Game) asks the kernel through IOCTL 0x24094, which refuses without the disc's security sector; XAM
+    // (0x816ADAC0) makes 0xC0053100 of that, and the dashboard shows "Unrecognized Disc. This disc is unreadable." The kernel is
+    // still asked; its refusal passes, as at the first start.
+    list.push_back({"disc authentication at a later start (17559)", "xbox360 XAM",
+                    "XAM's authentication of the disc before each start of its title but the first (17559: 0x816ADAC0) passes where the "
+                    "drive cannot do it: no security sector in the dump (the owner's decision, 2027-01-01)",
+                    run(0x816adb2c, std::array<u32, 4>{0x3d60c005, 0x7feafe70, 0x616b3100, 0x7d435838}),
+                    {{0x816adb38, 0x38600000}},
                     true, true});
 
     // A yield repeated in a loop sleeps the host thread a little first (native_call::delay_yield; the
