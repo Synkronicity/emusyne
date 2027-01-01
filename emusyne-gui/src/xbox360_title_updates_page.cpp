@@ -546,6 +546,7 @@ void imgui_emusyne_app::sync_xbox360_game_content() {
         if (binding.slot_id == "hard_disk") drive = binding.backing_path;
         else if (binding.slot_id == "disc") disc = binding.backing_path;
     }
+    protect_x360_saves(drive, disc);
     u64 offset = 0, length = 0;
     if (!drive.empty() && !machine_container_disk_region(drive, offset, length)) offset = length = 0;
     std::vector<std::string> done;
@@ -589,6 +590,10 @@ void imgui_emusyne_app::render_xbox360_title_updates_window() {
     const ImVec4 warning(1.0f, 0.75f, 0.3f, 1.0f), dim(0.6f, 0.6f, 0.6f, 1.0f);
     const std::string root = page.library_root(*this);
     ImGui::PushTextWrapPos(0.0f);
+    if (bool on = settings.get<setting::protect_x360_saves>(); ImGui::Checkbox("Protect my saves", &on)) settings.set<setting::protect_x360_saves>(on);
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+        ImGui::SetTooltip("Backs up your saves and profile before each run of a game and each time it saves, and keeps the newest 10 of each.\nEarlier saves, in a "
+                          "game's menu in the controller interface, goes back to one.");
     ImGui::TextDisabled("Library: %s", root.c_str());
     ImGui::SameLine();
     const bool pick_library = ImGui::SmallButton("Choose a folder...");

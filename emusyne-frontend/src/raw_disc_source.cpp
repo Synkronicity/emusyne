@@ -563,6 +563,9 @@ struct qcow2_disk {
     // and how often (under `lock`).
     u64 wrote_bytes{};
     std::chrono::system_clock::time_point wrote_at{}, tables_at{};
+    // qcow2_disk_writes: the writes past a place, and the last one's time (with `front` held).
+    u64 watched_from{~u64{0}}, watched_writes{};
+    std::chrono::steady_clock::time_point watched_at{};
     u64 tables_out{};
     void note_tables() {
         tables_at = std::chrono::system_clock::now();
@@ -1024,6 +1027,7 @@ struct qcow2_disk {
             ++queued_ever;
             wrote_bytes += bytes;
             wrote_at = std::chrono::system_clock::now();
+            if (offset + bytes > watched_from) ++watched_writes, watched_at = std::chrono::steady_clock::now();
             begin_use();
             hold.unlock();
             queue_ready.notify_one();
@@ -1161,6 +1165,13 @@ disks_saved save_open_disks() {
         if (!disk->save()) ++saved.failed;
     }
     return saved;
+}
+disk_writes qcow2_disk_writes(const disc_reader &reader, u64 from) {
+    if (reader.read_bytes != &qcow2_read_bytes || !reader.ctx) return {};
+    qcow2_disk &disk = *static_cast<qcow2_disk *>(reader.ctx);
+    const std::lock_guard<std::mutex> hold(disk.front);
+    if (disk.watched_from != from) disk.watched_from = from, disk.watched_writes = 0, disk.watched_at = {};
+    return {disk.watched_writes, std::chrono::duration<f64>(std::chrono::steady_clock::now() - disk.watched_at).count()};
 }
 bool qcow2_disk_in_place(const disc_reader &reader) {
     return reader.read_bytes == &qcow2_read_bytes && reader.ctx && static_cast<const qcow2_disk *>(reader.ctx)->in_place;

@@ -6021,6 +6021,9 @@ void imgui_emusyne_app::retire_x360_host_renderer()
 // and we reap it at the top of the next frame, once the GPU is idle.
 void imgui_emusyne_app::reap_fsys()
 {
+#if EMUSYNE_HAS_CORE(xbox360)
+    if (fsys != x360_saves_for) end_x360_saves_run(); // (its watcher lets the drive go first)
+#endif
     if (fsys_to_delete.empty()) return;
     wait_gpu_idle();
     for (auto *f : fsys_to_delete) {
@@ -19205,11 +19208,11 @@ void imgui_emusyne_app::answer_surround_question(int answer, bool play)
 }
 
 void imgui_emusyne_app::show_app_notice(std::string title, std::string text, std::vector<std::string> answers,
-                                        std::function<void(int)> answered)
+                                        std::function<void(int)> answered, int back)
 {
     if (answers.empty()) answers.emplace_back("OK");
     std::fprintf(stderr, "[gui] %s\n", title.c_str());
-    app_notices.push_back({std::move(title), std::move(text), std::move(answers), std::move(answered)});
+    app_notices.push_back({std::move(title), std::move(text), std::move(answers), std::move(answered), -1.0f, {}, back});
 }
 
 void imgui_emusyne_app::answer_app_notice(int chosen)
@@ -19231,17 +19234,17 @@ void imgui_emusyne_app::render_app_notice()
     }
     if (app_notices.empty()) return;
     const app_notice &notice = app_notices.front();
-    const int last = static_cast<int>(notice.answers.size()) - 1;
+    const int last = static_cast<int>(notice.answers.size()) - 1, back = notice.back_answer();
     const std::string id = notice.title + "##app_notice";
     ImGui::OpenPopup(id.c_str());
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     bool keep_open = true;
     if (!ImGui::BeginPopupModal(id.c_str(), &keep_open, ImGuiWindowFlags_AlwaysAutoResize)) {
-        if (!keep_open) answer_app_notice(last);
+        if (!keep_open) answer_app_notice(back);
         return;
     }
-    // Closed or Esc: the last button's answer (Cancel, or the notice's OK).
-    int chosen = !keep_open || ImGui::IsKeyPressed(ImGuiKey_Escape, false) ? last : -1;
+    // Closed or Esc: the last button's answer (Cancel, or the notice's OK), or the one the notice names.
+    int chosen = !keep_open || ImGui::IsKeyPressed(ImGuiKey_Escape, false) ? back : -1;
     ImGui::PushTextWrapPos(ImGui::GetFontSize() * 32.0f);
     ImGui::TextUnformatted(notice.text.c_str());
     ImGui::PopTextWrapPos();
@@ -19335,7 +19338,8 @@ void imgui_emusyne_app::do_play()
                             "Emusyne is putting games on the Xbox 360's hard drive or taking them off. Start this game when that is done.");
             return;
         }
-        if (which == jsm::systems::XBOX360 && (x360_updates_hold_launch() || x360_title_install_holds_launch())) return;
+        if (which == jsm::systems::XBOX360 && (x360_saves_hold_launch() || x360_updates_hold_launch() || x360_title_install_holds_launch()))
+            return;
 #endif
         if (fsys->machine_bundle_id.empty() && fsys->construction_request.mode) {
             const hardware_catalog &catalog = get_hardware_catalog();
@@ -21681,6 +21685,7 @@ void imgui_emusyne_app::end_frame_ui()
     watch_disk_space();
     poll_x360_update();
     poll_x360_title_install();
+    poll_x360_saves();
     render_insignia_notice();
     render_load_error();
     render_machine_stopped();
@@ -21754,6 +21759,9 @@ void imgui_emusyne_app::at_end()
     if (machine_import.worker.joinable()) machine_import.worker.join();
     gui_mt_stop(); gui_mt = false; // MT: join the emu worker before any teardown below touches the core
     record_finish(); // flush + close any open .einp recording before the system is torn down
+#if EMUSYNE_HAS_CORE(xbox360)
+    end_x360_saves_run();
+#endif
     reap_fsys();
     if (fsys) {
         wait_gpu_idle();

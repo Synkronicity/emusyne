@@ -335,6 +335,58 @@ bool package::verify(std::string &error) const {
     return true;
 }
 
+bool check_package(const reader &read, u64 size, std::string &error) {
+    std::vector<u8> head(HEADER_READ);
+    package_header h;
+    if (size < HEADER_READ || !read(0, head)) return fail(error, "shorter than an STFS header");
+    if (!read_package_header(head, h, error)) return false;
+    const u64 base = (u64(h.header_size) + BLOCK - 1) & ~u64(BLOCK - 1);
+    std::vector<u8> rest(base - 0x344);
+    if (base > size || !read(0x344, rest) || sha1::hash(rest) != h.content_id) return fail(error, "its header does not hash to its content ID");
+    const u8 *const vd = &head[0x379];
+    if (vd[0] != 0x24) return fail(error, "its volume descriptor is not STFS's");
+    const u32 blocks = be32(vd + 0x1C), copies = vd[2] & 1 ? 1 : 2; // of each table, one after the other
+    if (blocks > MAX_BLOCKS) return fail(error, "more blocks than three levels of hash tables cover");
+    if (!blocks) return true;
+    // A data block's place, after the tables up to its own (package::data_block, each table `copies` blocks).
+    const auto place = [&](u32 n) { return n + u64(copies) * (n / GROUP + 1 + (n >= GROUP ? n / LEVEL1 + 1 : 0) + (n >= LEVEL1 ? 1 : 0)); };
+    const auto load = [&](u64 at, std::vector<u8> &out) { return base + (at + 1) * BLOCK <= size && read(base + at * BLOCK, out); };
+    const auto second = [&](const u8 *entry) { return copies == 2 && entry[0x14] & 0x40 ? 1u : 0u; }; // the table an entry above means
+    // A package written anew: what a group of blocks holds says nothing once all of them are free (an entry's bits 15 to 29 count them;
+    // its table is not written again), nor a block that was set aside and never written (no hash). As consoles' saves have them.
+    const auto all_free = [&](const u8 *entry, u32 of) { return copies == 2 && (be32(entry + 0x14) >> 15 & 0x7FFF) >= of; };
+    const auto unwritten = [&](const u8 *entry) { return copies == 2 && std::all_of(entry, entry + 20, [](u8 b) { return !b; }); };
+    const auto is = [](const std::vector<u8> &table, const u8 *hash) { return !std::memcmp(sha1::hash(table).data(), hash, 20); };
+    const u32 levels = blocks <= GROUP ? 1 : blocks <= LEVEL1 ? 2 : 3;
+    std::vector<u8> top(BLOCK), level1(BLOCK), table(BLOCK), data(BLOCK);
+    const u64 top_at = levels == 1 ? place(0) - copies : levels == 2 ? place(GROUP) - 2 * copies : place(LEVEL1) - 3 * copies;
+    if (!load(top_at + (copies == 2 && vd[2] & 2 ? 1 : 0), top)) return fail(error, "it ends before its top hash table");
+    if (!is(top, vd + 8)) return fail(error, "its top hash table does not match its volume descriptor");
+    for (u32 first = 0; first < blocks; first += GROUP) {
+        const u32 g = first / GROUP;
+        if (levels == 1) table = top;
+        else {
+            if (levels == 2) level1 = top;
+            else if (first % LEVEL1 == 0) {
+                const u8 *const entry = &top[0x18 * (first / LEVEL1)];
+                // (Before the level-0 table of its first group; the first one's, after the first group.)
+                if (!load(place(first ? first : GROUP) - 2 * copies + second(entry), level1) || !is(level1, entry))
+                    return fail(error, "its level-1 table " + std::to_string(first / LEVEL1) + " does not match its entry");
+            }
+            const u8 *const entry = &level1[0x18 * (g % GROUP)];
+            if (all_free(entry, std::min(GROUP, blocks - first))) continue;
+            if (!load(place(first) - copies + second(entry), table) || !is(table, entry))
+                return fail(error, "its level-0 table " + std::to_string(g) + " does not match its entry");
+        }
+        for (u32 n = first; n < std::min(blocks, first + GROUP); ++n) {
+            const u8 *const entry = &table[0x18 * (n - first)];
+            if ((copies == 2 && !(entry[0x14] & 0x80)) || unwritten(entry)) continue; // not in use
+            if (!load(place(n), data) || !is(data, entry)) return fail(error, "its data block " + std::to_string(n) + " does not match its hash");
+        }
+    }
+    return true;
+}
+
 bool describe_content(const package &p, u64 size, std::string_view file_name, content_info &out, std::string &error) {
     out = {};
     out.content_type = p.header.content_type;

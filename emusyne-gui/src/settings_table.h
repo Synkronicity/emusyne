@@ -54,6 +54,7 @@ enum class setting_kind : u8 {
     row(persistent_store_sync_interval_ms, "settings", "persistent_store_sync_interval_ms", whole, 10000) \
     row(persistent_store_sync_on_pause, "settings", "persistent_store_sync_on_pause", yes_no, true) \
     row(picture_window, "settings", "picture_window", yes_no, false) \
+    row(protect_x360_saves, "settings", "xbox360_protect_saves", yes_no, true) \
     row(recent_limit, "settings", "recent_limit", whole, 20) \
     row(restore_persistent_stores_from_state, "settings", "restore_persistent_stores_from_state", yes_if_1, false) \
     row(rtc_default_user, "settings", "rtc_default_user", yes_no, false) \

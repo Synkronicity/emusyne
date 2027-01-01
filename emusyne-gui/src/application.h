@@ -34,6 +34,7 @@
 #include "xbox_content_page.h"
 #include "xbox_saves_page.h"
 #include "xbox360_drive_page.h"
+#include "xbox360_saves_page.h"
 #include "xbox360_title_updates_page.h"
 #include "xbox_patches.h"
 #include "bug_report.h"
@@ -353,10 +354,13 @@ struct imgui_emusyne_app {
         std::function<void(int)> answered;  // given the button picked, once; may be empty (a notice)
         float progress{-1.0f};              // of what it waits for, 0 to 1, as a bar under the text; below 0: no bar
         std::string progress_text;          // how far that is, in words
+        int back{-1};                       // the answer B, Esc or closing gives; -1: the last
+        [[nodiscard]] int back_answer() const { return back >= 0 ? back : static_cast<int>(answers.size()) - 1; }
     };
     std::deque<app_notice> app_notices;
+    // `back`: the answer B, Esc or closing gives, where that is not the last.
     void show_app_notice(std::string title, std::string text, std::vector<std::string> answers = {"OK"},
-                         std::function<void(int)> answered = {});
+                         std::function<void(int)> answered = {}, int back = -1);
     [[nodiscard]] bool app_notice_open() const { return !app_notices.empty(); }
     void render_app_notice();
     void answer_app_notice(int chosen);
@@ -1130,6 +1134,22 @@ struct imgui_emusyne_app {
     bool show_xbox360_drives{};
     bool xbox360_drives_was_showing{};
     int xbox360_drives_take_off{-1};
+    // "Protect my saves" (xbox360_saves_page.cpp): a 360's saves backed up before each run, and a game's earlier saves.
+    xbox360_saves_page xbox360_saves;
+    [[nodiscard]] std::string x360_backups_root() const;
+    [[nodiscard]] bool x360_saves_protected(u32 title);
+    bool x360_saves_hold_launch();     // the last run ended badly: back to the saves of before it?
+    bool x360_large_saves_hold_launch(u32 title); // large ones: keep copying them?
+    void protect_x360_saves(const std::string &drive, const std::string &disc);
+    void poll_x360_saves();            // each frame
+    void end_x360_saves_run();
+    void watch_x360_saves();           // each save a game makes copied as it is done, on a thread of its own
+    std::thread x360_saves_watcher;
+    std::atomic<bool> x360_saves_watch_ends{};
+    bool x360_saves_asking{};          // the question is up
+    bool x360_saves_on{};              // the running machine's saves are protected
+    std::string x360_saves_mark;       // the running game's mark, a file that goes as it ends well
+    const full_system *x360_saves_for{};
     // An arcade game or a demo started from its file goes on the drive first, and the start waits (xbox360_title_install.cpp).
     bool x360_title_install_holds_launch();
     void poll_x360_title_install();

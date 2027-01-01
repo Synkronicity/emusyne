@@ -10,6 +10,7 @@
 #include "game_content.h"
 #include "helpers/fatx/xbox360_content.h"
 #include "xbox360_game_content.h"
+#include "xbox360_save_backups.h"
 
 // Xbox 360 drives and game content without the GUI (xbox360_game_content, game_content): the drive's
 // volumes, the title updates and downloads on it, the game content library, and XboxUnity's listing.
@@ -102,6 +103,23 @@ i32 run_x360_tu_tool(i32 argc, char **argv) {
         for (const fatx::entry &e : entries)
             std::printf("%s %02x %10u  %s  %s%s\n", e.directory() ? "d" : "-", e.attributes, e.size,
                         fatx::time_text(e.stamps.written, v.epoch()).c_str(), e.name.c_str(), e.directory() ? "/" : "");
+        return 0;
+    }
+    if (tool == "--x360-fatx-saves") {
+        const auto drive = gc::open_drive(argv[2], false, error);
+        std::vector<std::string> done;
+        namespace sb = xbox360_save_backups;
+        const std::string root = argc > 3 ? argv[3] : "";
+        if (!drive || root.empty() || !sb::back_up(drive->data, root, std::time(nullptr), done, error)) {
+            std::fprintf(stderr, "%s: %s\n", argv[2], root.empty() ? "a folder for the backups is needed" : error.c_str());
+            return 1;
+        }
+        for (const std::string &line : done) std::printf("%s\n", line.c_str());
+        for (const sb::backup &b : sb::list(root)) {
+            std::string why;
+            std::printf("%s  %s  %zu files, %llu KB, %s\n", b.when.c_str(), b.game.c_str(), b.files.size(), static_cast<unsigned long long>(b.bytes() >> 10),
+                        sb::on_drive_whole(drive->data, b, why) ? "whole on the drive" : why.c_str());
+        }
         return 0;
     }
     if (tool == "--tu-disc") {

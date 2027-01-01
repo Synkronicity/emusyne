@@ -29,6 +29,8 @@ add_library(emusyne-frontend STATIC
         src/game_content.h
         src/xbox360_game_content.cpp  # the Xbox 360's: its drive, its packages, XboxUnity
         src/xbox360_game_content.h
+        src/xbox360_save_backups.cpp  # the 360's saves, copied before a game runs ("Protect my saves")
+        src/xbox360_save_backups.h
         src/zip_entry.cpp  # a file in a zip, read at any offset where it lies
         src/zip_entry.h
         src/launch_extension.cpp  # the extension a file goes by: an Xbox 360 title's package has none of its own

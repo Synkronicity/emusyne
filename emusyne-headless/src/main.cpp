@@ -185,7 +185,7 @@ int main(int argc, char **argv)
         std::fprintf(stderr, "usage: %s --tu-disc DISC | --tu-check PACKAGE | --tu-library LIBRARY | --tu-add LIBRARY PACKAGE | "
                              "--tu-unity LISTING.json | --tu-list HDD.img | --tu-install HDD.img PACKAGE | "
                              "--tu-remove HDD.img TITLEID | --tu-sync HDD.img DISC LIBRARY | "
-                             "--x360-fatx-ls HDD.img [PART:]PATH | --x360-fatx-check HDD.img [PART]; an Xbox 360 drive "
+                             "--x360-fatx-ls HDD.img [PART:]PATH | --x360-fatx-check HDD.img [PART] | --x360-fatx-saves HDD.img BACKUPS; an Xbox 360 drive "
                              "image is raw, its partitions data (Partition1), compat, cache0, cache1; PACKAGE a title update or "
                              "downloadable content; --tu-install, --tu-remove and --tu-sync write the image\n",
                      argv[0]);
