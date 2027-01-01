@@ -4126,26 +4126,33 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 f.raw[0] = f.raw[1] = d << 8 | f.stencil;
                 return f;
             };
-            samples_known = counted_fills == '2' && c.cover_exact && fills_on && every_pixel && ((c.flat && z_fills) || (!c.cover_transformed && stencils && !writes_z)) ? fill_samples : 0;
-            samples_kind = (zt->msaa & 3) | (covered.x0 > c.cover_x0 || covered.y0 > c.cover_y0 || covered.x1 < c.cover_x1 || covered.y1 < c.cover_y1 ? 4u : 0u);
-            if (fills_on && c.flat && every_pixel && countable && !c.dump && covered.x1 > covered.x0 && covered.y1 > covered.y0 &&
-                (z_fills ? !exact_depth() : !(writes_z || stencils))) {
-                bool fill = !z_fills || whole_tiles(*zt, covered);
-                std::array<edram_fill, 4> colours;
-                u32 written = 0;
-                for (u32 i = 0; i < 4 && fill; ++i) {
+            // The colours a flat one writes, as fills (colours_fill: each target it writes takes one), and their tiles filled.
+            std::array<edram_fill, 4> colours;
+            u32 colours_written = 0;
+            const auto colours_fill = [&] {
+                for (u32 i = 0; i < 4; ++i) {
                     const u32 mask = (c.reg(CTX::RB_COLOR_MASK) >> (4 * i)) & 0xf;
                     if (!ts[i] || !mask || mode != 4) continue;
                     const float scale = std::ldexp(1.0f, static_cast<i32>(c.reg(CTX::color_info(i)) << 6) >> 26);
                     std::array<float, 4> v = c.flat_color;
                     for (float &x : v) x *= scale;
-                    fill = !i && mask == 0xf && (c.reg(CTX::blend_control(i)) & 0x1fff1fff) == 0x00010001 && (c.flat & X::render_command::FLAT_COLOR) &&
-                           whole_tiles(*ts[i], covered) && colour_fill(ts[i]->format, v, colours[i]);
-                    written |= 1u << i;
+                    if (i || mask != 0xf || (c.reg(CTX::blend_control(i)) & 0x1fff1fff) != 0x00010001 || !(c.flat & X::render_command::FLAT_COLOR) ||
+                        !whole_tiles(*ts[i], covered) || !colour_fill(ts[i]->format, v, colours[i]))
+                        return false;
+                    colours_written |= 1u << i;
                 }
-                if (fill) {
-                    for (u32 i = 0; i < 4; ++i)
-                        if ((written >> i) & 1) fill_tiles(*ts[i], covered, colours[i]);
+                return true;
+            };
+            const auto fill_colours = [&] {
+                for (u32 i = 0; i < 4; ++i)
+                    if ((colours_written >> i) & 1) fill_tiles(*ts[i], covered, colours[i]);
+            };
+            samples_known = counted_fills == '2' && c.cover_exact && fills_on && every_pixel && ((c.flat && z_fills) || (!c.cover_transformed && stencils && !writes_z)) ? fill_samples : 0;
+            samples_kind = (zt->msaa & 3) | (covered.x0 > c.cover_x0 || covered.y0 > c.cover_y0 || covered.x1 < c.cover_x1 || covered.y1 < c.cover_y1 ? 4u : 0u);
+            if (fills_on && c.flat && every_pixel && countable && !c.dump && covered.x1 > covered.x0 && covered.y1 > covered.y0 &&
+                (z_fills ? !exact_depth() : !(writes_z || stencils))) {
+                if ((!z_fills || whole_tiles(*zt, covered)) && colours_fill()) {
+                    fill_colours();
                     if (z_fills) fill_tiles(*zt, covered, half_fill());
                     ++flat_draws;
                     count_fill();
@@ -4160,10 +4167,12 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 count_fill();
                 continue;
             } else if (fills_on && every_pixel && countable && !c.dump && covered.x1 > covered.x0 && covered.y1 > covered.y0 && writes_z && !stencils && (c.flat & X::render_command::FLAT_DEPTH) &&
-                       (mode == 5 || !(c.reg(CTX::RB_COLOR_MASK) & 0xffff)) && depth_fills_on && !exact_depth() &&
+                       depth_fills_on && !exact_depth() && colours_fill() &&
                        fill_half(cb, *zt, covered, VK_IMAGE_ASPECT_DEPTH_BIT, half_fill(), end_pass)) {
-                // The depth alone, the stencil under it left (Saints Row: Gat out of Hell and IV, each of their shadow maps: a 1040x1040
-                // one carried over into the 4x view of half its size and back).
+                // The depth, the stencil under it left (Saints Row: Gat out of Hell and IV, each of their shadow maps: a 1040x1040
+                // one carried over into the 4x view of half its size and back), and any colour with it (Hydro Thunder Hurricane's
+                // shadow maps, a 32-bit float beside the depth, six a picture).
+                fill_colours();
                 count_fill();
                 continue;
             } else drawn("not a clear");
