@@ -3,6 +3,7 @@
 #include "helpers/emu_rdtsc.h"
 #include "helpers/audio_ring.h"
 #include <array>
+#include <optional>
 #include <thread>
 #include <functional>
 #include <mutex>
@@ -1262,11 +1263,13 @@ struct core final : jsm_system {
     std::shared_ptr<void> hdd_owner;
     bool attach_hard_disk_reader(const disc_reader &reader, std::shared_ptr<void> owner, const char *name);
     void detach_hard_disk();
-    // The profile on the hard drive that is signed in at the start (xbox360_content::last_profile): its offline XUID, 0 for none.
-    u64 drive_profile();
-    std::vector<u64> drive_profiles();
+    // The profile signed in at the start (xbox360_content::own_profile), by its offline XUID: 0 for none, and on a drive that has
+    // none yet the one that will be made (make_first_profile).
+    u64 start_profile();
+    bool make_first_profile{};
+    std::optional<std::vector<u64>> drive_profiles(); // none: no drive, or not readable
     // Three profiles on the hard drive (xbox360_profiles.cpp): how far that is since power-on, the caller's registers over it.
-    enum class make_profiles_step : u8 { waiting, making, done } make_profiles_now{};
+    enum class make_profiles_step : u8 { waiting, making, signing_in, done } make_profiles_now{};
     u64 make_profiles_sp{}, make_profiles_lr{}, make_profiles_args[2]{}, make_profiles_xuid{};
     bool make_profiles_call(PPC::core &c, u64 &cycles);
     // Bytes put into the running thread's memory by its addresses, as its own stores are; false where a page is not there.

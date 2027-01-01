@@ -316,9 +316,11 @@ std::vector<guest_patch> make() {
                                                                         0x7c7f1b78, 0x7c9e2378, 0x483c8e31});
         for (const auto &e : run(XAM_WRITE_NEW_PROFILE, std::array<u32, 6>{0x21660000, 0x38c00000, 0x7d6b5910, 0x556b003c, 0x38eb0003, 0x4bfffbec}))
             expect.push_back(e);
+        for (const auto &e : run(XAM_SIGN_IN_DEFAULT, std::array<u32, 6>{0x7d8802a6, 0x480500bd, 0x9421ff50, 0x7c7f1b78, 0x7c9e2378, 0x7cbd2b78}))
+            expect.push_back(e);
         list.push_back({"three profiles (17559)", "xbox360 XAM",
                         "XAM's XamNotifyCreateListener (17559: 0x816A9378), which a title calls as it starts: where the hard drive has fewer than "
-                        "three profiles, XAM makes the missing ones (Player2 and on: 0x81686D78, where its own XamProfileCreate "
+                        "three profiles, XAM makes the missing ones, and signs in Player1 where there was none (Player2 and on: 0x81686D78, where its own XamProfileCreate "
                         "ends); its own code then runs",
                         expect, {{XAM_NOTIFY_CREATE_LISTENER, native_call_word(native_call::make_profiles)}}, true, true});
     }

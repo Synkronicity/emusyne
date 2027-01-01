@@ -277,7 +277,7 @@ bool core::attach_hard_disk_reader(const disc_reader &reader, std::shared_ptr<vo
     return true;
 }
 
-std::vector<u64> core::drive_profiles() {
+std::optional<std::vector<u64>> core::drive_profiles() {
     struct drive_blocks final : fatx::block_io {
         explicit drive_blocks(ATA::core &drive) : drive(drive) {}
         bool read(u64 offset, std::span<u8> out) override {
@@ -290,12 +290,18 @@ std::vector<u64> core::drive_profiles() {
         [[nodiscard]] bool writable() const override { return false; }
         ATA::core &drive;
     } blocks(sata_hdd.drive);
-    if (!sata_hdd.link.device_attached || blocks.size() < MIN_BYTES) return {};
+    if (!sata_hdd.link.device_attached || blocks.size() < MIN_BYTES) return std::nullopt;
     fatx::volume data;
-    return data.open_xbox360_partition(blocks, "data") ? xbox360_content::profiles(data) : std::vector<u64>{};
+    if (!data.open_xbox360_partition(blocks, "data")) return std::nullopt;
+    return xbox360_content::profiles(data);
 }
 
-u64 core::drive_profile() { return xbox360_content::own_profile(drive_profiles()); }
+u64 core::start_profile() {
+    const auto there = drive_profiles();
+    // (A drive without one: Player1, which is made as the first title starts, and then signed in.)
+    make_first_profile = there && there->empty();
+    return make_first_profile ? xbox360_content::PLAYER_PROFILE + 1 : there ? xbox360_content::own_profile(*there) : 0;
+}
 
 void core::detach_hard_disk() {
     if (hdd_rd.flush && sata_hdd.drive.read_at) flush_hdd(this);
