@@ -16410,7 +16410,9 @@ bool imgui_emusyne_app::preparing_shaders()
         } else if (p.disc) {
             // (Once a game, or after an update: what its disc holds is compiled before the first picture, not in the middle of play.)
             title = "Reading this game's shaders from its disc...", note = p.general ? "" : "Or start now: they are built as the game runs.";
-            snprintf(count, sizeof(count), "%.0f / %.0f MB, %u s", p.done / 1048576.0, p.total / 1048576.0, seconds);
+            // (With what it has found so far: a disc that holds few is not worth the wait, and "Start now" is there.)
+            snprintf(count, sizeof(count), "%.0f / %.0f MB, %u s, %llu shaders found", p.done / 1048576.0, p.total / 1048576.0, seconds,
+                     static_cast<unsigned long long>(p.found));
         } else {
             title = x360_disc_scanning ? "Building this game's shaders from its disc..." : "Preparing shaders...";
             note = p.general ? "Only the first time after an update." : "Or start now: those left are built as the game runs.";
