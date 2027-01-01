@@ -118,6 +118,8 @@ bool handle_resident_fault(u64 address, const u64 *gprs, u64 pc, u64 *resume_pc,
 // the layer's unprotected view of RAM.
 bool write_log_fetch(u64 *bits, size_t pages);
 bool write_log_reprotect(const u64 *bits, size_t pages);
+bool write_log_rearm_later(const u64 *bits, size_t pages);
+bool write_log_armed_since(u64 *bits, size_t pages);
 bool write_log_take_foreign();
 // A debugging aid: the page's write-log state and its mappings in every context, as text.
 void write_log_audit(u32 physical, char *out, size_t size);

@@ -328,6 +328,7 @@ struct adapter {
     std::array<uint16_t, alias_capacity> free_slots{};
     size_t free_count{};
 } state;
+bool ram_write_log_attached{};
 
 struct continuation {
     cpu_fault_handler handler{};
@@ -542,6 +543,8 @@ bool install_xbox_dynamic(XBOX::core *xbox) {
 #endif
 
 void remove_pc_memory() {
+    if (ram_write_log_attached) jsm::g_ram_write_log.detach();
+    ram_write_log_attached = false;
     set_timer_handler(nullptr, nullptr);
     set_in_place_service(nullptr, nullptr);
     set_checkpoint_page(nullptr, nullptr, nullptr);

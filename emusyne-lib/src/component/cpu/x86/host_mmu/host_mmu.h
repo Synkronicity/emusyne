@@ -51,6 +51,8 @@ bool track_page_table(u32 physical_page);
 bool watch_fetch_a_page(u32 structure_physical, u32 code_physical_page);
 void protect_code_page(u32 physical_page);
 bool write_log_reprotect(const u64 *bits, size_t pages);
+bool write_log_rearm_later(const u64 *bits, size_t pages);
+bool write_log_armed_since(u64 *bits, size_t pages);
 bool write_log_fetch(u64 *bits, size_t pages);
 bool write_log_protected(u32 physical);
 u8 *host_view();

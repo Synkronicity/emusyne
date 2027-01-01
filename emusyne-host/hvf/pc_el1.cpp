@@ -21,7 +21,11 @@
 #include <time.h>
 #endif
 #include "component/cpu/x86/native/common/code_allocator.h"
+#include "component/cpu/x86/host_mmu/host_mmu.h"
 #include "component/timing/dynamic_host.h"
+#include "helpers/console_diagnostics.h"
+#include "helpers/ram_write_log.h"
+#include "helpers/test_env.h"
 #include "helpers/work_pool.h"
 #include <algorithm>
 #include <array>
@@ -160,7 +164,30 @@ bool register_pc_media(PC::core &pc) {
 }
 #endif
 #if EMUSYNE_HAS_CORE(xbox)
-bool register_xbox_media(XBOX::core &) { return true; }
+// The RAM write log (helpers/ram_write_log.h), as WHP's and KVM's boards attach it: pages the renderer read its
+// textures from are armed read-only in the VM's tables, so that a later hand-over knows unchanged memory without
+// hashing it again. The machine and its compiled code run inside the VM, where a store to an armed page faults into
+// the memory layer; a thread outside it faults on nothing, so the APU's, a disc read's and every device's stores are
+// noted (ram_write_log::note_host_store). EMUSYNE_RAM_WRITE_LOG=0: off.
+bool register_xbox_media(XBOX::core &xbox) {
+    if (ram_write_log_attached) return true;
+    const char *setting = test_env("EMUSYNE_RAM_WRITE_LOG");
+    if (setting && std::atoi(setting) == 0) return true;
+    // Only where the machine's RAM is the memory layer's own, backed by the VM.
+    const u8 *const ram = xbox.ram_data();
+    if (std::none_of(state.files.begin(), state.files.end(), [&](const file_span &f) { return f.host == ram; })) return true;
+    jsm::g_ram_write_log.attach(ram, XBOX::core::ram_size,
+        {nullptr,
+         [](void *, uint64_t *bits, size_t pages, bool *) { return X86::host_mmu::write_log_fetch(bits, pages); },
+         // Armed by the CPU's own thread inside the VM (one page's translation dropped), not from here, the host's side of
+         // the hand-over's service or the pull job's thread (every translation dropped): the marks say when.
+         [](void *, const uint64_t *bits, size_t pages) { return X86::host_mmu::write_log_rearm_later(bits, pages); },
+         true, true, // stores made outside the VM are not caught: the devices' are noted
+         [](void *, uint64_t *bits, size_t pages) { return X86::host_mmu::write_log_armed_since(bits, pages); }});
+    ram_write_log_attached = true;
+    if (console_diagnostics) std::fprintf(stderr, "[el1] RAM write log on: %u MB\n", XBOX::core::ram_size >> 20);
+    return true;
+}
 #endif
 } // namespace el1
 #endif

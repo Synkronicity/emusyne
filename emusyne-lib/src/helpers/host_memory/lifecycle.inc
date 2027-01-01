@@ -240,6 +240,8 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     g_write_log.protected_page.assign(ram_size >> 12, 0);
     g_backing.protection.reasons.assign(ram_size >> 12, 0);
     g_write_log.written.assign(((ram_size >> 12) + 63) / 64, 0);
+    for (auto *bits : {&g_write_log.wanted, &g_write_log.arming, &g_write_log.in_effect}) bits->assign(g_write_log.written.size(), 0);
+    g_write_log.wanted_any = false;
 #if !defined(_WIN32)
     if (g_backing.host_ram) {
         g_write_log.foreign = std::make_unique<std::atomic<u64>[]>(g_write_log.written.size());
@@ -374,6 +376,8 @@ void teardown() {
     policy_teardown_end();
     g_context_set.write_alias_possible.clear();
     g_write_log.protected_page.clear();
+    for (auto *bits : {&g_write_log.wanted, &g_write_log.arming, &g_write_log.in_effect}) bits->clear();
+    g_write_log.wanted_any = false;
     g_backing.protection.reasons.clear();
     g_write_log.written.clear();
 #if !defined(_WIN32)

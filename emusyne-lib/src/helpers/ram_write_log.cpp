@@ -90,6 +90,9 @@ void ram_write_log::begin_session() {
     open = true;
     ++sessions;
     ++session_index;
+    // The pages the host armed since the last session (a host that arms later): before the stores it caught are folded
+    // in, so that one caught on a page armed since stays "written".
+    if (host.armed_since && host.armed_since(host.context, fetched.data(), pages)) armed(fetched.data());
     bool all = false;
     if (!host.fetch(host.context, fetched.data(), pages, &all)) {
         all = true;
@@ -164,22 +167,26 @@ void ram_write_log::arm() {
     if (any && !host.rearm(host.context, to_rearm.data(), pages)) {
         for (size_t w = 0; w < words; ++w) watched[w] &= ~to_rearm[w];
         change_all();
-    } else if (any && host.armed_marks) {
+    } else if (any && host.armed_marks && !host.armed_since) {
         // Armed now (and in effect: rearm settles): what was read of these pages was read unarmed, and is not
         // trusted (the next read hashes again, after this stamp). A store caught since rearm armed it left
         // "written": kept.
-        const uint64_t now = stamp();
-        for (size_t w = 0; w < words; ++w)
-            for (uint64_t left = to_rearm[w]; left; left &= left - 1) {
-                uint64_t was = UNARMED;
-                const size_t page = w * 64 + static_cast<size_t>(__builtin_ctzll(left));
-                marks[page].compare_exchange_strong(was, now, std::memory_order_acq_rel);
-                last_armed[page].store(now, std::memory_order_relaxed);
-                vouched[page] = 0;
-                asked[page] = 0;
-            }
+        armed(to_rearm.data());
     }
     std::fill(to_rearm.begin(), to_rearm.end(), 0);
+}
+
+void ram_write_log::armed(const uint64_t *bits) {
+    const uint64_t now = stamp();
+    for (size_t w = 0; w < words; ++w)
+        for (uint64_t left = bits[w]; left; left &= left - 1) {
+            uint64_t was = UNARMED;
+            const size_t page = w * 64 + static_cast<size_t>(__builtin_ctzll(left));
+            marks[page].compare_exchange_strong(was, now, std::memory_order_acq_rel);
+            last_armed[page].store(now, std::memory_order_relaxed);
+            vouched[page] = 0;
+            asked[page] = 0;
+        }
 }
 
 void ram_write_log::watch(const uint8_t *p, size_t bytes) {

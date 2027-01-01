@@ -1487,6 +1487,8 @@ bool invalidate_page(u32, u32) { return false; }
 void prepare_internal_write(u32, bool) {}
 bool page_table_write_fault(u32) { return false; }
 bool write_log_reprotect(const u64 *, size_t) { return false; }
+bool write_log_rearm_later(const u64 *, size_t) { return false; }
+bool write_log_armed_since(u64 *, size_t) { return false; }
 bool write_log_fetch(u64 *, size_t) { return false; }
 bool write_log_protected(u32) { return false; }
 u8 *host_view() { return nullptr; }

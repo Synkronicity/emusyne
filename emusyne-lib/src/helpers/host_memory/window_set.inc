@@ -422,6 +422,7 @@ static void publish_mapped_page(u32 linear_page, u32 mapped_physical_page, u8 al
 bool map_pages(u32 linear, u32 physical, u32 count, bool write) {
     [[maybe_unused]] const layer_guard held_layer;
     if (!vcpu().window_pool || !g_backing.ram) return false;
+    arm_wanted();
     if (!count || count > LINEAR_PAGES || (linear & 0xFFFu) || (physical & 0xFFFu))
         return false;
     const bool lfb = physical >= g_backing.machine->lfb_base &&

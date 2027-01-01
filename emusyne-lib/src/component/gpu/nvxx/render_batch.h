@@ -311,6 +311,8 @@ struct render_source {
         for (auto &[key, record] : textures) record.resend = true;
     }
     u64 log_unhashed{};
+    // The bytes of the textures read at hand-overs that were hashed, and that the RAM write log spared (the end's report).
+    u64 texture_bytes_hashed{}, texture_bytes_spared{};
     u64 draws{}, same_state_joins{}, compared_joins{}, kept_textures{};
     void resend_texture(const texture_key &key) {
         if (auto found = textures.find(key); found != textures.end()) found->second.resend = true;
@@ -322,13 +324,20 @@ private:
         u64 used{}, bytes{};
         bool resend{};
         u64 stamp{};
+        // What content was folded from (texture_parts): a hash of each 4 KB page of RAM the texture's bytes lie in, then its
+        // palette's. A read the RAM write log does not vouch for whole hashes only the pages written since stamp.
+        std::vector<u64> parts;
     };
     struct texture_read {
         texture_key key;
         u64 physical{}, bytes{}, palette{};
         u32 palette_bytes{};
         u64 content{};
+        // The record's parts, and which of them the log vouches for (read_textures); empty: every part is hashed.
+        std::vector<u64> parts;
+        std::vector<u8> vouched;
     };
+    static u64 texture_parts(const u8 *memory, u64 memory_size, texture_read &read);
     static constexpr u64 parallel_read_bytes = 256 << 10;
     std::unordered_map<texture_key, texture_record, texture_key_hash> textures;
     std::unordered_set<texture_key, texture_key_hash> seen;
