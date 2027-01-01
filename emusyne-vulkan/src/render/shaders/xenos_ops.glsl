@@ -10,7 +10,7 @@ layout(std430, set = 0, binding = 1) readonly buffer xenos_constants_block {
     uint alpha_test;          // bit 3 on, bits 0-2 the function (RB_COLORCONTROL's)
     float alpha_ref;          // RB_ALPHA_REF
     uint guards_met[2];       // the vertex shader's guards the boolean constants meet, the pixel shader's
-    int window_offset[2];     // PA_SC_WINDOW_OFFSET where the draw's positions are moved by it, else 0
+    int unused_window[2];
     uint primitive;           // 1 points, 2 lines, 0 the rest (the generated parameters' signs)
     float color_scale[4];     // each colour target's 2^(RB_COLORn_INFO's exponent bias): its output times it
     uint loops[32];           // the loop constants (0x4908-0x4927): count bits 0-7, aL's start 8-15, its step 16-23
