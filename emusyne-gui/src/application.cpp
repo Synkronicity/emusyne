@@ -79,6 +79,7 @@ extern char **environ;
 #include "gamepad_input.h"
 #include "fps_camera_controls.h"
 #include "ui_script.h"
+#include "folder_disc.h"
 #include "audio_cd_songs.h"
 #include "xr_quest.h"
 #include "head_tracking.h"
@@ -6301,6 +6302,10 @@ static void default_load_path(char *out, size_t out_sz, jsm::systems system, App
 static void remember_media_directory(AppSettings &settings, jsm::systems system, const char *path)
 {
     if (!path || !path[0]) return;
+    // A game's files in a folder: where the folder is, among the other games.
+    std::string game_folder;
+    if (system == jsm::systems::XBOX || system == jsm::systems::XBOX360) game_folder = game_files_folder(path).string();
+    if (!game_folder.empty()) path = game_folder.c_str();
     const char *forward = strrchr(path, '/');
     const char *backward = strrchr(path, '\\');
     const char *separator = forward > backward ? forward : backward;
