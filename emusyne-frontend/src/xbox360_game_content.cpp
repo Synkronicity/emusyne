@@ -491,7 +491,7 @@ bool read_title_package(const std::string &path, title_package &out) {
     title_source f;
     if (!f.open(path)) return false;
     const xbox360_content::package_header &h = f.header;
-    out = {h.title_id, h.content_type, h.display_name.empty() ? h.title_name : h.display_name, h.magic == "CON ", h.licenses, f.name, f.bytes};
+    out = {h.title_id, h.content_type, h.name(), h.magic == "CON ", h.licenses, f.name, f.bytes};
     return true;
 }
 
