@@ -89,12 +89,15 @@ void imgui_emusyne_app::look_for_x360_update() {
     });
 }
 
-// Looked for at the player's word, and no answer: said, as no later launch looks by itself.
-void imgui_emusyne_app::tell_x360_no_answer() {
+// Looked for at the player's word, and none comes of it: said, over the game as it starts.
+void imgui_emusyne_app::tell_x360_no_update(std::string why) {
     close_x360_update_wait();
-    show_app_notice(looking_title, "XboxUnity did not answer. The game starts without an update; Updates and DLC in the game's menu "
-                                   "looks again.");
+    show_app_notice(looking_title, std::move(why));
     start_after_x360_updates();
+}
+
+void imgui_emusyne_app::tell_x360_no_answer() { // (no later launch looks by itself)
+    tell_x360_no_update("XboxUnity did not answer. The game starts without an update; Updates and DLC in the game's menu looks again.");
 }
 
 void imgui_emusyne_app::poll_x360_update() {
@@ -131,8 +134,15 @@ void imgui_emusyne_app::poll_x360_update() {
             for (const gc::xboxunity::offer &o : page.offers)
                 if (o.media_id == page.disc_title.media_id && (!newest || o.number > newest->number)) newest = o;
         }
-        if (!newest) {
-            start_after_x360_updates();
+        if (!newest) { // said: the player asked
+            bool others;
+            {
+                std::lock_guard lock(page.results);
+                others = !page.offers.empty();
+            }
+            tell_x360_no_update(others ? "No title update was found for this version of the game (XboxUnity has some for others). The game "
+                                         "starts without one."
+                                       : "No title update was found for this game. The game starts without one.");
             return;
         }
         close_x360_update_wait();

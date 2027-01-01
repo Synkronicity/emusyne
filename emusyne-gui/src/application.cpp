@@ -5454,7 +5454,7 @@ bool imgui_emusyne_app::el1_stop_ends_app()
     const bool failed = el1_failed.load(std::memory_order_relaxed);
     const std::string reason = !el1_failure_reason.empty() ? el1_failure_reason
         : el1::abandoned_reason() ? std::string(el1::abandoned_reason())
-        : std::string("its run in the resident VM failed; the details are in the log ([el1] and [whp] lines)");
+        : std::string("its run in the virtual machine failed; the details are in the log");
     if (el1_preflight || benchmark_mode) {
         if (failed) std::fprintf(stderr, "[emusyne] exiting: the machine stopped: %s\n", reason.c_str());
         done = true;
@@ -5570,8 +5570,14 @@ void imgui_emusyne_app::gui_mt_start()
         }
 #endif
         if (!installed) {
-            el1_start_failed("the resident VM (the Windows Hypervisor Platform, or EL1 on a Mac) could not be set "
-                             "up for it; the details are in the log ([el1] and [whp] lines)");
+#if defined(_WIN32)
+            constexpr char vm[] = "the Windows Hypervisor Platform";
+#elif defined(__APPLE__)
+            constexpr char vm[] = "macOS's Hypervisor";
+#else
+            constexpr char vm[] = "KVM";
+#endif
+            el1_start_failed(std::string("its virtual machine (") + vm + ") could not be set up; the details are in the log");
             return;
         }
 #if EMUSYNE_HAS_CORE(pc)

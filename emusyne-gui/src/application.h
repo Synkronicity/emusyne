@@ -1153,6 +1153,7 @@ struct imgui_emusyne_app {
     void look_for_x360_update();
     void poll_x360_update();           // each frame
     void close_x360_update_wait();
+    void tell_x360_no_update(std::string why);
     void tell_x360_no_answer();
     void start_after_x360_updates();
     // A 360 game's first launch asks whether its disc is scanned for shaders (xbox360_disc_scan_ask.cpp), once the other
