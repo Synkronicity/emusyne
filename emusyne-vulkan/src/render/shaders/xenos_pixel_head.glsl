@@ -59,12 +59,14 @@ vec4 xenos_held(const vec4 v, const uint bits) {
     return mix(clamp(v, range.x, range.y), vec4(0.0), nan);
 }
 
-// The generated parameters (SQ_PROGRAM_CNTL param_gen), by Xenia's notes: |xy| the pixel's position
-// on screen (whole numbers; less the window offset where the positions were moved by it), x negative
-// on a back face, y negative on a point; zw a point's coordinates (gl_PointCoord), else 0, z
-// negative on a line. A zero's sign carries it (-0.0).
+// The generated parameters (SQ_PROGRAM_CNTL param_gen), by Xenia's notes: |xy| the pixel's position in the target (whole numbers),
+// x negative on a back face, y negative on a point; zw a point's coordinates (gl_PointCoord), else 0, z negative on a line. A
+// zero's sign carries it (-0.0). The position is not put back by the window offset of a draw moved by one: Far Cry Instincts
+// Predator draws its picture in two halves, the right one moved 640 pixels to the left, copies each as it is so far to the same
+// place, and its water looks behind itself there by this position. Put back by it (to 2027-01-01) the right half looked 640 pixels
+// past its copy, and its water was black.
 vec4 xenos_param_gen() {
-    const vec2 p = floor(gl_FragCoord.xy) - vec2(xenos_constants.window_offset[0], xenos_constants.window_offset[1]);
+    const vec2 p = floor(gl_FragCoord.xy);
     const uint prim = xenos_constants.primitive;
     const vec2 zw = prim == 1u ? gl_PointCoord : vec2(0.0);
     return vec4(gl_FrontFacing ? p.x : -p.x, prim == 1u ? -p.y : p.y, prim == 2u ? -zw.x : zw.x, zw.y);

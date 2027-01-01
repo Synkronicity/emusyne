@@ -23,8 +23,8 @@ constexpr VkFormat TARGET_FORMAT = VK_FORMAT_R8G8B8A8_UNORM;
 constexpr VkFormat PACKED10_FORMAT = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
 
 // xenos_ops.glsl's constants block: alu[512] vec4, fetch[192], vertex_base[96], texture_binding[32],
-// the alpha test and its reference, the guards met (the vertex shader's, the pixel shader's), the
-// window offset the positions were moved by, the primitive's kind (xenos.frag's generated parameters),
+// the alpha test and its reference, the guards met (the vertex shader's, the pixel shader's), two
+// words no longer read (WINDOW_AT), the primitive's kind (xenos.frag's generated parameters),
 // each colour target's scale (std430: a float array straight after the primitive's word).
 constexpr u32 ALU_BYTES = 512 * 16, FETCH_AT = ALU_BYTES, VERTEX_BASE_AT = FETCH_AT + 192 * 4,
               TEXTURE_BINDING_AT = VERTEX_BASE_AT + 96 * 4, ALPHA_AT = TEXTURE_BINDING_AT + 32 * 4, GUARDS_AT = ALPHA_AT + 8,

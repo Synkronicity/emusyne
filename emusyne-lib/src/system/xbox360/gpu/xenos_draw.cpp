@@ -226,7 +226,7 @@ bool capture_draw(const u8 *ram, u64 ram_size, render_command &out, bool &record
     if ((out.reg(CTX::SQ_PROGRAM_CNTL) >> 18) & 1) {
         if (((out.reg(CTX::SQ_CONTEXT_MISC) >> 8) & 0xff) >= 64)
             return fail(why, why_size, "the pixel shader's generated parameters past its registers", out.reg(CTX::SQ_CONTEXT_MISC));
-        report_unmodelled("xenos draw", "the pixel shader's generated parameters: |xy| the pixel (less the window offset where applied), x negative on a back face, y on a point, z on a line; zw a point's coordinates, else 0 (Xenia's notes)");
+        report_unmodelled("xenos draw", "the pixel shader's generated parameters: |xy| the pixel in its target, x negative on a back face, y on a point, z on a line; zw a point's coordinates, else 0 (Xenia's notes)");
     }
     for (u32 i = 0; i < 4; ++i) {
         if (!((out.color_targets() >> i) & 1)) continue;

@@ -89,6 +89,11 @@ struct package_header {
     std::string display_name;
     std::string title_name;
     license_summary licenses;
+    // What the package goes by in lists. An arcade game's is its title's: the package's own may be a short or a store's one
+    // ("Hydro Thunder" for Hydro Thunder Hurricane, "LUMINES LIVE! - Base Pack"). A demo's own says that it is one.
+    [[nodiscard]] const std::string &name() const {
+        return display_name.empty() || (content_type == CT_arcade && !title_name.empty()) ? title_name : display_name;
+    }
 };
 // The header of an STFS package: its first 8 KiB.
 constexpr u32 PACKAGE_HEADER_BYTES = 0x2000;

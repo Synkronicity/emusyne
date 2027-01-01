@@ -141,6 +141,13 @@ constexpr u64 ANYONE = ~0ull, A_CONSOLE = 0xF000000000000001ull, A_PROFILE = 0x0
 void headers_and_licenses() {
     const package_header h = header_of(make_package({.licenses = {{ANYONE, 1}}}));
     check(h.magic == "LIVE" && h.content_type == CT_arcade && h.title_id == 0x58410000 && h.display_name == "A Test Title", "the header's fields");
+    package_header named;
+    named.display_name = "Hydro Thunder", named.title_name = "Hydro Thunder Hurricane", named.content_type = CT_arcade;
+    check(named.name() == "Hydro Thunder Hurricane", "an arcade game goes by its title's name");
+    named.content_type = CT_demo;
+    check(named.name() == "Hydro Thunder", "a demo by its package's");
+    named.display_name.clear();
+    check(named.name() == "Hydro Thunder Hurricane", "one without a name of its own by its title's");
     const auto of = [](std::vector<std::pair<u64, u32>> licenses) { return header_of(make_package({.licenses = std::move(licenses)})).licenses; };
     license_summary l = of({{ANYONE, 1}});
     check(l.anyone_full && l.anyone_opens && !l.someone_full, "licensed in full to anyone");

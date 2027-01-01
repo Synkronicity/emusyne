@@ -139,9 +139,7 @@ void write_constants(u8 *k, const X::render_command &c, const u32 *vertex_base, 
     const u32 met_hi[2] = {static_cast<u32>(c.vs_met >> 32), static_cast<u32>(c.ps_met >> 32)};
     std::memcpy(k + GUARDS_HI_AT, met_hi, sizeof met_hi);
     {
-        const u32 off = c.reg(CTX::PA_SC_WINDOW_OFFSET);
-        const bool moved = (c.reg(CTX::PA_SU_SC_MODE_CNTL) >> 16) & 1;
-        const i32 window[2] = {moved ? signed15(off) : 0, moved ? signed15(off >> 16) : 0};
+        static constexpr u32 window[2]{}; // (no longer read)
         const u32 prim = c.initiator & 0x3f, kind = prim == 1 ? 1u : (prim == 2 || prim == 3) ? 2u : 0u;
         std::memcpy(k + WINDOW_AT, window, sizeof window);
         std::memcpy(k + PRIMITIVE_AT, &kind, 4);

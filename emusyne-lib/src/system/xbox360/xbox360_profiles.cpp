@@ -1,10 +1,13 @@
-// Profiles for the players who have none. A game with split screen (Hydro Thunder Hurricane) wants each player signed in to a
-// profile, and the console makes one only by hand: a name typed with a controller, for each player. Where more controllers are
-// connected than the hard drive has profiles, the missing ones are made as a title starts (the guest patch "profiles for more
-// players", xbox360_patches.cpp), by XAM's own code, so that they are what the console would have made: offline profiles named
-// Player2 and on, in the sign-in list from then on. With one controller and one profile nothing is ever written.
+// Three profiles on every hard drive, one for each controller. A game with split screen (Hydro Thunder Hurricane) wants each
+// player signed in to a profile, and the console makes one only by hand: a name typed with a controller, for each player. Where
+// the drive has fewer than three, the missing ones are made as a title starts (the guest patch "three profiles", xbox360_patches.cpp),
+// by XAM's own code, so that they are what the console would have made: offline profiles named Player2 and on (Player1 too on a
+// drive with none, which is then signed in), in the sign-in list from then on. However many controllers are there: one may be
+// switched on later.
+#include <algorithm>
 #include <array>
 #include <cstdio>
+#include <utility>
 #include <vector>
 
 #include "helpers/fatx/xbox360_content.h"
@@ -37,27 +40,28 @@ bool core::make_profiles_call(PPC::core &c, u64 &cycles) {
     cycles = 0;
     auto &r = c.regs;
     const u64 here = c.cia;
-    // The next profile to make: one for each controller past the profiles there are, by the first player's number that is free; 0: none.
+    // The next profile to make, by the first player's number that is free; 0: the drive has one for each controller port.
     const auto missing = [&]() -> u64 {
-        size_t players = 0;
-        for (const auto &port : controller_ports) players += port.plugged != nullptr;
-        if (players < 2) return 0;
-        const std::vector<u64> there = drive_profiles();
-        if (there.size() >= players) return 0;
-        for (u64 n = there.empty() ? 1 : 2; n <= 4; ++n)
-            if (const u64 xuid = xbox360_content::PLAYER_PROFILE + n; std::ranges::find(there, xuid) == there.end()) return xuid;
+        const auto there = drive_profiles();
+        if (!there || there->size() >= controller_ports.size()) return 0;
+        for (u64 n = there->empty() ? 1 : 2; n <= 4; ++n)
+            if (const u64 xuid = xbox360_content::PLAYER_PROFILE + n; std::ranges::find(*there, xuid) == there->end()) return xuid;
         return 0;
+    };
+    const auto call = [&](make_profiles_step step, u32 function) {
+        make_profiles_now = step;
+        r.lr = here;
+        r.pc = c.next_address(here + (static_cast<i64>(function) - static_cast<i64>(XAM_NOTIFY_CREATE_LISTENER)));
+        return true;
     };
     const auto make = [&](u64 xuid) {
         std::array<u8, ACCOUNT_BYTES> account{};
         const char name[] = {'P', 'l', 'a', 'y', 'e', 'r', static_cast<char>('0' + (xuid & 15))};
         for (size_t i = 0; i < sizeof name; ++i) account[NAME + 2 * i + 1] = static_cast<u8>(name[i]);
         if (!put_guest(c, r.gpr[1] + ACCOUNT, account)) return false;
-        make_profiles_now = make_profiles_step::making, make_profiles_xuid = xuid;
+        make_profiles_xuid = xuid;
         r.gpr[3] = HARD_DRIVE, r.gpr[4] = xuid, r.gpr[5] = r.gpr[1] + ACCOUNT, r.gpr[6] = NEW;
-        r.lr = here;
-        r.pc = c.next_address(here + (static_cast<i64>(XAM_WRITE_NEW_PROFILE) - static_cast<i64>(XAM_NOTIFY_CREATE_LISTENER)));
-        return true;
+        return call(make_profiles_step::making, XAM_WRITE_NEW_PROFILE);
     };
     const auto leave = [&] {
         r.gpr[1] += FRAME;
@@ -74,20 +78,32 @@ bool core::make_profiles_call(PPC::core &c, u64 &cycles) {
             make_profiles_args[0] = r.gpr[3], make_profiles_args[1] = r.gpr[4];
             if (make(xuid)) return true;
             r.gpr[1] = caller;
-            make_profiles_now = make_profiles_step::failed;
+            make_profiles_now = make_profiles_step::done;
             std::fprintf(stderr, "[xbox360] no profile made for player %u: no room for its account on the title's stack\n", static_cast<u32>(xuid & 15));
+        } else {
+            make_profiles_now = make_profiles_step::done; // (the drive is not looked at again till the next power-on)
         }
     } else if (make_profiles_now == make_profiles_step::making && r.gpr[1] == make_profiles_sp) {
         const u32 result = static_cast<u32>(r.gpr[3]), player = static_cast<u32>(make_profiles_xuid & 15);
         if (static_cast<i32>(result) < 0) {
             std::fprintf(stderr, "[xbox360] no profile made for player %u: XAM answered %08x\n", player, result);
-            make_profiles_now = make_profiles_step::failed; // (not asked again till the next power-on)
+            make_profiles_now = make_profiles_step::done; // (not asked again till the next power-on)
         } else {
             std::fprintf(stderr, "[xbox360] a profile for player %u made on the hard drive: Player%u\n", player, player);
             const u64 made = make_profiles_xuid, next = missing();
             if (next && next != made && make(next)) return true;
-            make_profiles_now = next == made ? make_profiles_step::failed : make_profiles_step::waiting;
+            make_profiles_now = make_profiles_step::done;
+            // The first on the drive is signed in as the one a console starts with: XAM does that once, at power-on, when it
+            // was not there. Asked as XAM asks itself then: by the console's settings, which name it (start_profile).
+            if (std::exchange(make_first_profile, false)) {
+                r.gpr[3] = 1, r.gpr[4] = 0, r.gpr[5] = 0;
+                return call(make_profiles_step::signing_in, XAM_SIGN_IN_DEFAULT);
+            }
         }
+        leave();
+    } else if (make_profiles_now == make_profiles_step::signing_in && r.gpr[1] == make_profiles_sp) {
+        std::fprintf(stderr, "[xbox360] Player1 signed in: XAM answered %08x\n", static_cast<u32>(r.gpr[3]));
+        make_profiles_now = make_profiles_step::done;
         leave();
     }
     PPC::decode(HOST_CALL_DISPLACED)->exec(c, HOST_CALL_DISPLACED);
