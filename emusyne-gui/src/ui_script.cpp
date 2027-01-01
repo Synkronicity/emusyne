@@ -102,6 +102,15 @@ bool ui_script::attach_pad() {
     return true;
 }
 
+void ui_script::take_pad_out(size_t n) {
+    SDL_Joystick *const pad = pads[n];
+    std::erase_if(buttons, [pad](const held_button &b) { return b.pad == pad; });
+    const SDL_JoystickID id = SDL_GetJoystickID(pad);
+    SDL_CloseJoystick(pad);
+    SDL_DetachVirtualJoystick(id);
+    pads.erase(pads.begin() + static_cast<std::ptrdiff_t>(n));
+}
+
 void ui_script::take_pads_out() {
     buttons.clear();
     for (SDL_Joystick *pad : pads) {
@@ -246,6 +255,11 @@ void ui_script::step(ImGuiIO &io, console_ui &console, bool &quit) {
         i32 wanted = 0;
         if (!(words >> wanted) || wanted < 1 || wanted > 8) bad();
         else while (static_cast<i32>(pads.size()) < wanted && attach_pad()) {}
+    } else if (verb == "unpad") {
+        // unpad N: the script's Nth controller goes away, as one whose battery is empty; the ones after it count one less.
+        i32 which = 0;
+        if (!(words >> which) || which < 1 || which > static_cast<i32>(pads.size())) bad();
+        else take_pad_out(static_cast<size_t>(which - 1));
     } else if (verb == "pad") {
         std::string button;
         words >> button;
