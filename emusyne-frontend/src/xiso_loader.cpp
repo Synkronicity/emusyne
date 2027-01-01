@@ -1,6 +1,7 @@
 #include "xiso_loader.h"
 #include "raw_disc_source.h"
 #include "disc_image.h"
+#include "folder_disc.h"
 
 #include <algorithm>
 #include <cctype>
@@ -91,7 +92,8 @@ bool mfs_add_xiso_path(multi_file_set *ROMs, const char *path) {
         printf("[XISO] %s is neither an Xbox game disc image nor a DVD-Video one\n", path);
         return false;
     }
-    const std::filesystem::path file = path;
+    // (A game's folder, by its program: the disc goes by the folder's name.)
+    const std::filesystem::path folder = game_files_folder(path), file = folder.empty() ? std::filesystem::path(path) : folder;
     std::string dir = file.parent_path().string();
     if (dir.empty()) dir = ".";
 
@@ -103,7 +105,7 @@ bool mfs_add_xiso_path(multi_file_set *ROMs, const char *path) {
     track.data_frames = static_cast<u32>(length / sector_bytes);
     ROMs->disc_toc.push_back(track);
     const std::string name = file.filename().string();
-    if (compressed_disc_name(path) || file.extension() == ".chd" || file.extension() == ".CHD")
+    if (!folder.empty() || compressed_disc_name(path) || file.extension() == ".chd" || file.extension() == ".CHD")
         ROMs->add_image_reference(name.c_str(), dir.c_str(), offset, length);
     else ROMs->add_reference(file.filename().string().c_str(), dir.c_str(), offset, length);
     if (ROMs->files.size() != 1 || !ROMs->files[0].reference_only ||
@@ -112,6 +114,8 @@ bool mfs_add_xiso_path(multi_file_set *ROMs, const char *path) {
         ROMs->clear();
         return false;
     }
+    if (std::string error; !folder.empty())
+        if (const std::unique_ptr<disc_image> image = open_disc_image(path, error)) ROMs->disc_files = image->layout();
     return true;
 }
 

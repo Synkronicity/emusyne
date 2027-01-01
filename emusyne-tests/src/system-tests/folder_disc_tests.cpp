@@ -9,6 +9,8 @@
 #include <vector>
 
 #include "folder_disc.h"
+#include "helpers/disc_layout.h"
+#include "helpers/simplebuf.h"
 
 namespace fs = std::filesystem;
 
@@ -108,6 +110,16 @@ int main() {
         bool all = true;
         for (size_t at = 0, n = 1; at < pieces.size(); at += n, n = n * 5 % 7919 + 1) all &= disc->read(at, &pieces[at], n = std::min(n, pieces.size() - at));
         check(all && whole == pieces, "read in pieces");
+        // And as the machine has it, one piece of memory.
+        simplebuf8 mapped;
+        check(disc->layout() && mapped.map_layout(*disc->layout(), error), "mapped: " + error);
+        check(mapped.sz == whole.size() && !std::memcmp(mapped.ptr, whole.data(), whole.size()), "the mapped disc is the one that is read");
+        mapped.forget(0, mapped.sz);
+        check(!std::memcmp(mapped.ptr, whole.data(), whole.size()), "still, once its pages were let go");
+        simplebuf8 taken;
+        taken.steal(mapped);
+        check(!mapped.ptr && taken.sz == whole.size() && !std::memcmp(taken.ptr, whole.data(), whole.size()), "and in other hands");
+        taken.release();
         const found x = look_path(*disc, "default.xex");
         check(!whole[size_t{x.sector} * 2048 + x.bytes] && !disc->read(disc->size() - 1, whole.data(), 2), "nothing past an end");
     }

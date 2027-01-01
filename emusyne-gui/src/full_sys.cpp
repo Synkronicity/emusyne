@@ -49,6 +49,7 @@
 #include "chd_loader.h"
 #include "ccd_loader.h"
 #include "disc_image.h"
+#include "folder_disc.h"
 #include "xiso_loader.h"
 #include "launch_extension.h"
 #include "xbox360_game_content.h"
@@ -478,7 +479,7 @@ static u32 mfs_add_path(multi_file_set *ROMs, const char *path, bool is_folder, 
         return mfs_add_ccd_path(ROMs, path);
     // An Xbox game disc shares .iso with every other disc: its XDVDFS descriptor tells them apart.
     u64 partition{}, partition_bytes{};
-    if (str_ends_with_ci(path, ".xiso") || compressed_disc_name(path) ||
+    if (str_ends_with_ci(path, ".xiso") || compressed_disc_name(path) || !game_files_folder(path).empty() ||
         (str_ends_with_ci(path, ".iso") && xiso_game_partition(path, partition, partition_bytes)) ||
         (which == jsm::systems::XBOX && str_ends_with_ci(path, ".iso") && dvd_video_image(path)))
         return mfs_add_xiso_path(ROMs, path);

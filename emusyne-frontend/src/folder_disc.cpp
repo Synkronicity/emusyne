@@ -1,5 +1,6 @@
 #include "folder_disc.h"
 #include "raw_file.h"
+#include "helpers/disc_layout.h"
 
 #include <cstring>
 #include <list>
@@ -140,40 +141,38 @@ public:
         // The descriptor, the directories' tables, then the files.
         u64 next = DESCRIPTOR + 1;
         if (!place_tables(root, next, error)) return false;
-        tables.resize((next - DESCRIPTOR) * SECTOR);
-        u8 *const d = tables.data();
+        made->head.resize(next * SECTOR);
+        u8 *const d = made->head.data() + DESCRIPTOR * SECTOR;
         std::memcpy(d, SIGNATURE, SIGNATURE_BYTES);
         std::memcpy(d + SECOND_SIGNATURE, SIGNATURE, SIGNATURE_BYTES);
         put32(d + ROOT_SECTOR, root.sector);
         put32(d + ROOT_BYTES, root.bytes);
         place_files(root, next);
         write_tables(root);
-        total = next * SECTOR;
-        return total <= MOST_BYTES || refuse(error, "the folder holds more than a disc can");
+        made->bytes = aligned(next) * SECTOR;
+        return made->bytes <= MOST_BYTES || refuse(error, "the folder holds more than a disc can");
     }
-    [[nodiscard]] u64 size() const override { return total; }
+    [[nodiscard]] u64 size() const override { return made->bytes; }
+    [[nodiscard]] std::shared_ptr<const disc_layout> layout() const override { return made; }
     [[nodiscard]] const char *kind() const override { return "folder"; }
 
     bool read(u64 offset, void *out, u64 bytes) const override {
-        if (offset > total || bytes > total - offset) return false;
+        if (offset > made->bytes || bytes > made->bytes - offset) return false;
         auto *to = static_cast<u8 *>(out);
-        const u64 tables_at = DESCRIPTOR * SECTOR, tables_end = tables_at + tables.size();
+        const std::vector<u8> &head = made->head;
+        const auto &files = made->files;
         while (bytes) {
             u64 n = bytes;
-            if (offset < tables_at) {
-                n = std::min(n, tables_at - offset);
-                std::memset(to, 0, n);
-            } else if (offset < tables_end) {
-                n = std::min(n, tables_end - offset);
-                std::memcpy(to, tables.data() + (offset - tables_at), n);
+            if (offset < head.size()) {
+                n = std::min(n, head.size() - offset);
+                std::memcpy(to, head.data() + offset, n);
             } else {
-                // (The files lie one after another, each from a sector of its own: the last that begins by here.)
-                const auto after = std::upper_bound(files.begin(), files.end(), offset, [](u64 at, const file &f) { return at < f.at; });
-                const file &f = *std::prev(after);
-                const u64 in = offset - f.at, whole = sectors(f.bytes) * SECTOR;
-                n = std::min(n, whole - in);
-                const u64 held = in < f.bytes ? std::min(n, f.bytes - in) : 0;
-                if (held && !read_file(static_cast<size_t>(&f - files.data()), in, to, held)) return false;
+                // (The files lie one after another: the last that begins by here, and the place where the next one does.)
+                const auto after = std::upper_bound(files.begin(), files.end(), offset, [](u64 at, const disc_layout::file &f) { return at < f.at; });
+                n = std::min(n, (after == files.end() ? made->bytes : after->at) - offset);
+                const disc_layout::file *const f = after == files.begin() ? nullptr : &*std::prev(after);
+                const u64 in = f ? offset - f->at : 0, held = f && in < f->bytes ? std::min(n, f->bytes - in) : 0;
+                if (held && !read_file(static_cast<size_t>(f - files.data()), in, to, held)) return false;
                 std::memset(to + held, 0, n - held);
             }
             to += n, offset += n, bytes -= n;
@@ -182,13 +181,10 @@ public:
     }
 
 private:
-    struct file {
-        u64 at{}, bytes{};
-        fs::path path;
-    };
-    std::vector<u8> tables; // from the descriptor on
-    std::vector<file> files;
-    u64 total{};
+    std::shared_ptr<disc_layout> made = std::make_shared<disc_layout>();
+
+    // The next sector a file may begin at.
+    static u64 aligned(u64 sector) { return (sector + disc_layout::ALIGNMENT / SECTOR - 1) / (disc_layout::ALIGNMENT / SECTOR) * (disc_layout::ALIGNMENT / SECTOR); }
 
     // The files open, the last used first: a game may have thousands.
     static constexpr size_t MOST_OPEN = 64;
@@ -212,14 +208,14 @@ private:
                 place_files(n, next);
                 continue;
             }
-            n.sector = n.bytes ? next : 0;
+            n.sector = n.bytes ? aligned(next) : 0;
             if (!n.bytes) continue;
-            files.push_back({next * SECTOR, n.bytes, n.path});
-            next += sectors(n.bytes);
+            made->files.push_back({n.sector * SECTOR, n.bytes, n.path.string()});
+            next = n.sector + sectors(n.bytes);
         }
     }
     void write_tables(const node &directory) {
-        if (directory.bytes) table(directory).write(directory, tables.data() + (directory.sector - DESCRIPTOR) * SECTOR);
+        if (directory.bytes) table(directory).write(directory, made->head.data() + directory.sector * SECTOR);
         for (const node &n : directory.inside)
             if (n.directory) write_tables(n);
     }
@@ -231,9 +227,9 @@ private:
             if (have != open_files.end()) {
                 open_files.splice(open_files.begin(), open_files, have);
             } else {
-                auto made = std::make_shared<raw_file>();
-                if (!made->open(files[n].path.string().c_str())) return false;
-                open_files.emplace_front(n, std::move(made));
+                auto opened = std::make_shared<raw_file>();
+                if (!opened->open(made->files[n].path.c_str())) return false;
+                open_files.emplace_front(n, std::move(opened));
                 if (open_files.size() > MOST_OPEN) open_files.pop_back();
             }
             f = open_files.front().second;

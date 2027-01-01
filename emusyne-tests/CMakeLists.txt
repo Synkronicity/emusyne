@@ -810,7 +810,8 @@ if(BUILD_TESTING)
 endif()
 
 # A game's folder as a disc.
-add_executable(folder-disc-tests src/system-tests/folder_disc_tests.cpp ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/folder_disc.cpp)
+add_executable(folder-disc-tests src/system-tests/folder_disc_tests.cpp ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/folder_disc.cpp
+    ${CMAKE_SOURCE_DIR}/emusyne-lib/src/helpers/simplebuf.cpp)
 target_include_directories(folder-disc-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src ${CMAKE_SOURCE_DIR}/emusyne-frontend/src)
 if(BUILD_TESTING)
     add_test(NAME folder-disc COMMAND folder-disc-tests)
@@ -853,6 +854,7 @@ add_executable(qcow2-tests
     ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/qcow2_host.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/raw_disc_source.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/disc_image.cpp
+    ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/folder_disc.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/xiso_loader.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/host_memory.cpp)
 target_include_directories(qcow2-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src

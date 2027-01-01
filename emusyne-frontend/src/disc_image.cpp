@@ -1,5 +1,6 @@
 #include "disc_image.h"
 #include "miniz_tinfl.h"
+#include "folder_disc.h"
 #include "raw_file.h"
 #include <libchdr/chd.h>
 
@@ -518,6 +519,7 @@ chd_holds chd_contents(const char *path) {
 }
 
 std::unique_ptr<disc_image> open_disc_image(const char *path, std::string &error) {
+    if (const std::filesystem::path folder = game_files_folder(path); !folder.empty()) return open_folder_disc(folder, error);
     if (ends_with_ci(path, ".chd")) {
         auto image = std::make_unique<chd_image>();
         if (!image->open(path, error)) return nullptr;

@@ -1244,7 +1244,7 @@ struct core final : jsm_system {
     disc_reader_thread disc_reads;
     std::atomic<bool> disc_came{false};
     void disc_data_came();
-    bool insert_disc(read_file_buf &file);
+    bool insert_disc(read_file_buf &file, const disc_layout *files = nullptr); // (files: a folder's, in the image's place)
     void eject_disc();
     // A title in a package (an arcade title, a demo) in the disc's place (xbox360_start_title.cpp): no disc in the drive, and
     // the package, which the frontend has put on the hard drive, started once the dashboard has come up. Its path as the

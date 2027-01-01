@@ -7,6 +7,7 @@
 #include "disc_image.h"
 #include "launch_extension.h"
 #include "qcow2_host.h"
+#include "folder_disc.h"
 #include "xbox360_game_content.h"
 
 #include <condition_variable>
@@ -478,6 +479,7 @@ void mfs_add_folder(multi_file_set *mfs, const std::string &path) {
 bool build_rom_mfs(multi_file_set *mfs, const std::string &path, chd_async_owner *owner) {
     namespace fs = std::filesystem;
     std::error_code ec;
+    if (!game_files_folder(path).empty()) return mfs_add_xiso_path(mfs, path.c_str()); // a game's files in a folder
     if (fs::is_directory(path, ec)) { mfs_add_folder(mfs, path); return !mfs->files.empty(); }
     if (!fs::is_regular_file(path, ec)) { printf("ROM not found: %s\n", path.c_str()); return false; }
     if (ends_with_ci(path, ".cue")) { mfs_add_playlist(mfs, path, false); return mfs->files.size() > 0; }

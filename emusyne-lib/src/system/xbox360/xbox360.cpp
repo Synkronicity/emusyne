@@ -160,7 +160,7 @@ void core::describe_io() {
     pios.optical_drive.disc_drive.mechanism = DDM_generic_attach;
     pios.optical_drive.disc_drive.insert_disc = [](jsm_system *system, physical_io_device &device, multi_file_set &files) {
         auto &machine = *static_cast<core *>(system);
-        device.disc_drive.media_present = !files.files.empty() && machine.insert_disc(files.files.front());
+        device.disc_drive.media_present = !files.files.empty() && machine.insert_disc(files.files.front(), files.disc_files.get());
     };
     pios.optical_drive.disc_drive.remove_disc = [](jsm_system *system) {
         auto &machine = *static_cast<core *>(system);
