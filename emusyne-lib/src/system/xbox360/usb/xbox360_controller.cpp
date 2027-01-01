@@ -255,11 +255,12 @@ controller::controller(u32 instance) {
 // rear); three root ports of the first OHCI controller (it has four) are taken until something says
 // otherwise, chosen by the players they become. The 17559 kernel numbers the players as it finds the
 // controllers that are there at power-on: on one OHCI controller its root ports one after another,
-// the highest first, but the two OHCI controllers side by side, whichever is done first. With the
-// ports spread over both, the first of three controllers was player 1 on one computer and not on
-// another.
+// but the two OHCI controllers side by side, whichever is done first. With the ports spread over
+// both, the first of three controllers was player 1 on one computer and not on another. Of the root
+// ports 0 to 2 it takes 2 first, then 0, then 1 (seen in each of four starts with all three
+// connected; why in that order is not known).
 void wire_controller_ports(XBOX360::core &board) {
-    static constexpr std::array<std::pair<u8, u8>, 3> wiring{{{0, 2}, {0, 1}, {0, 0}}};
+    static constexpr std::array<std::pair<u8, u8>, 3> wiring{{{0, 2}, {0, 0}, {0, 1}}};
     for (u32 n = 0; n < board.controller_ports.size(); ++n)
         board.controller_ports[n] = {&board, wiring[n].first, wiring[n].second, nullptr};
 }
