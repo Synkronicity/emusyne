@@ -809,6 +809,14 @@ if(BUILD_TESTING)
     set_tests_properties(resident-disk PROPERTIES LABELS "storage;offline" TIMEOUT 30)
 endif()
 
+# A game's folder as a disc.
+add_executable(folder-disc-tests src/system-tests/folder_disc_tests.cpp ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/folder_disc.cpp
+    ${CMAKE_SOURCE_DIR}/emusyne-lib/src/helpers/simplebuf.cpp)
+target_include_directories(folder-disc-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src ${CMAKE_SOURCE_DIR}/emusyne-frontend/src)
+if(BUILD_TESTING)
+    add_test(NAME folder-disc COMMAND folder-disc-tests)
+endif()
+
 # The qcow2 library (helpers/qcow2) with the front end's side of it: host files and miniz's inflater.
 # The oracle suites run qemu-img and qemu-io from PATH and are skipped without them. The long suites
 # run only when asked for: ctest -C long -L qcow2-long.
@@ -846,6 +854,7 @@ add_executable(qcow2-tests
     ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/qcow2_host.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/raw_disc_source.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/disc_image.cpp
+    ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/folder_disc.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/xiso_loader.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/host_memory.cpp)
 target_include_directories(qcow2-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src

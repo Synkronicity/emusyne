@@ -173,7 +173,7 @@ CT_PORTS(ports,
     CT_PORT("controller.3", "Controller port 3", "xbox.controller_port", XBOX::USB::bind_controller_port),
     CT_PORT("controller.4", "Controller port 4", "xbox.controller_port", XBOX::USB::bind_controller_port));
 // A .chd only when it holds a DVD (chdman createdvd): the front end reads its metadata.
-CT_EXTENSIONS(dvd_extensions, ".iso", ".xiso", ".cci", ".cso", ".zso", ".chd");
+CT_EXTENSIONS(dvd_extensions, ".iso", ".xiso", ".cci", ".cso", ".zso", ".chd", ".xbe"); // (.xbe: default.xbe, of a game's files in a folder)
 // The console's hard disk: the dashboard on C:, saves on E:.
 CT_EXTENSIONS(machine_extensions, ".qcow2");
 CT_RESOURCES(resources,

@@ -10,6 +10,7 @@ add_library(emusyne-frontend STATIC
         src/chd_source.cpp   # .chd disc loading (libchdr)
         src/chd_source.h
         src/disc_image.cpp  # disc images as plain bytes: .iso, and compressed (CCI, CSO, ZSO)
+        src/folder_disc.cpp  # a game's folder as the disc it came from
         src/disc_image.h
         src/raw_disc_source.cpp  # Xbox game discs: loaded or streamed
         src/raw_disc_source.h

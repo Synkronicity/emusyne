@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
@@ -16,6 +17,7 @@
 
 #include "simplebuf.h"
 #include "buf.h"
+#include "disc_layout.h"
 
 #ifdef _WIN32
 static bool map_temp(size_t insz, u8 *&ptr, i32 &, void *&base, size_t &len, void *&h0, void *&h1)
@@ -166,6 +168,132 @@ bool simplebuf8::map_file(const char *path, u64 offset, u64 length, bool writabl
     return true;
 }
 
+#ifdef _WIN32
+namespace {
+// A file's view placed inside memory reserved for all of them: the calls that can (Windows 10 version 1803) are looked up, as the
+// import libraries of older kits do not have them.
+constexpr ULONG REPLACE_PLACEHOLDER = 0x4000, RESERVE_PLACEHOLDER = 0x40000, PRESERVE_PLACEHOLDER = 0x2;
+using virtual_alloc2 = PVOID(WINAPI *)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, void *, ULONG);
+using map_view3 = PVOID(WINAPI *)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, void *, ULONG);
+} // namespace
+
+bool simplebuf8::map_layout(const disc_layout &layout, std::string &error) {
+    release();
+    error.clear();
+    const HMODULE base = GetModuleHandleA("kernelbase.dll");
+    const auto alloc2 = base ? reinterpret_cast<virtual_alloc2>(reinterpret_cast<void *>(GetProcAddress(base, "VirtualAlloc2"))) : nullptr;
+    const auto view3 = base ? reinterpret_cast<map_view3>(reinterpret_cast<void *>(GetProcAddress(base, "MapViewOfFile3"))) : nullptr;
+    if (!alloc2 || !view3) {
+        error = "this Windows cannot show a folder as a disc (Windows 10 version 1803 or later can)";
+        return false;
+    }
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    const u64 page = info.dwPageSize;
+    const auto up = [](u64 v, u64 to) { return (v + to - 1) / to * to; };
+    const u64 total = up(layout.bytes, disc_layout::ALIGNMENT);
+    auto *const all = static_cast<u8 *>(alloc2(nullptr, nullptr, static_cast<SIZE_T>(total), MEM_RESERVE | RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0));
+    if (!all) {
+        error = "no room in memory for the disc";
+        return false;
+    }
+    // Zeros for what lies between the files, one page file's section for all of it.
+    const HANDLE zeros = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READONLY, 0, static_cast<DWORD>(disc_layout::ALIGNMENT), nullptr);
+    u64 at = 0; // mapped up to here; what follows is one placeholder
+    const auto cut = [&](u64 bytes) { return at + bytes == total || VirtualFree(all + at, static_cast<SIZE_T>(bytes), MEM_RELEASE | PRESERVE_PLACEHOLDER); };
+    const auto gap = [&](u64 to) {
+        while (at < to) {
+            const u64 n = std::min(to - at, disc_layout::ALIGNMENT);
+            if (!zeros || !cut(n) || !view3(zeros, nullptr, all + at, 0, static_cast<SIZE_T>(n), REPLACE_PLACEHOLDER, PAGE_READONLY, nullptr, 0)) return false;
+            pieces.push_back({all + at, false});
+            at += n;
+        }
+        return true;
+    };
+    bool ok = true;
+    if (const u64 head = up(layout.head.size(), page); head) {
+        ok = cut(head) && alloc2(nullptr, all, static_cast<SIZE_T>(head), MEM_RESERVE | MEM_COMMIT | REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0);
+        if (ok) {
+            std::memcpy(all, layout.head.data(), layout.head.size());
+            pieces.push_back({all, true});
+            at = head;
+        }
+    }
+    for (size_t n = 0; n < layout.files.size() && ok; ++n) {
+        const disc_layout::file &f = layout.files[n];
+        ok = gap(f.at);
+        if (!ok) break;
+        const HANDLE file = CreateFileA(f.path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        LARGE_INTEGER size{};
+        const bool same = file != INVALID_HANDLE_VALUE && GetFileSizeEx(file, &size) && static_cast<u64>(size.QuadPart) == f.bytes;
+        const HANDLE mapping = same ? CreateFileMappingA(file, nullptr, PAGE_READONLY, 0, 0, nullptr) : nullptr;
+        const u64 whole = up(f.bytes, page);
+        ok = mapping && cut(whole) && view3(mapping, nullptr, all + at, 0, static_cast<SIZE_T>(whole), REPLACE_PLACEHOLDER, PAGE_READONLY, nullptr, 0);
+        // (The view keeps the file open.)
+        if (mapping) CloseHandle(mapping);
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+        if (!ok) {
+            error = f.path + (same ? " could not be mapped" : " cannot be read, or has changed");
+            break;
+        }
+        pieces.push_back({all + at, false});
+        at += whole;
+    }
+    ok = ok && gap(total);
+    if (zeros) CloseHandle(zeros);
+    map_base = all;
+    map_len = static_cast<size_t>(total);
+    kept_head = layout.head.size();
+    if (!ok) {
+        if (error.empty()) error = "the disc could not be put together in memory";
+        if (at < total) VirtualFree(all + at, 0, MEM_RELEASE);
+        release();
+        return false;
+    }
+    ptr = static_cast<u8 *>(map_base);
+    sz = static_cast<size_t>(layout.bytes);
+    mask = sz - 1;
+    return true;
+}
+#else
+bool simplebuf8::map_layout(const disc_layout &layout, std::string &error) {
+    release();
+    error.clear();
+    const auto page = sysconf(_SC_PAGESIZE);
+    if (page <= 0 || disc_layout::ALIGNMENT % static_cast<u64>(page) || layout.head.size() > layout.bytes || layout.bytes > SIZE_MAX) {
+        error = "this computer's memory pages are too large for it";
+        return false;
+    }
+    // Zeros everywhere first, which take no memory until they are read; then the head, and each file over its place.
+    void *const all = mmap(nullptr, static_cast<size_t>(layout.bytes), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (all == MAP_FAILED) {
+        error = std::string("no room in memory for the disc: ") + std::strerror(errno);
+        return false;
+    }
+    map_base = all;
+    map_len = static_cast<size_t>(layout.bytes);
+    kept_head = layout.head.size();
+    if (!layout.head.empty()) std::memcpy(all, layout.head.data(), layout.head.size());
+    for (const disc_layout::file &f : layout.files) {
+        const i32 file = ::open(f.path.c_str(), O_RDONLY | O_CLOEXEC);
+        struct stat info{};
+        // (A file shorter than it was: what lies past its end is no memory, a fault where it is read.)
+        const bool same = file >= 0 && fstat(file, &info) == 0 && static_cast<u64>(info.st_size) == f.bytes;
+        const bool mapped = same && mmap(static_cast<u8 *>(all) + f.at, static_cast<size_t>(f.bytes), PROT_READ, MAP_SHARED | MAP_FIXED, file, 0) != MAP_FAILED;
+        if (file >= 0) ::close(file);
+        if (!mapped) {
+            error = f.path + (same ? " could not be mapped" : " cannot be read, or has changed");
+            release();
+            return false;
+        }
+    }
+    ptr = static_cast<u8 *>(map_base);
+    sz = map_len;
+    mask = sz - 1;
+    return true;
+}
+#endif
+
 bool simplebuf8::flush(u64 offset, u64 length) {
     if (!map_base || offset > map_len || length > map_len - offset) return false;
     if (!length) return true;
@@ -184,6 +312,11 @@ bool simplebuf8::flush(u64 offset, u64 length) {
 void simplebuf8::forget(u64 offset, u64 length) const {
     if (!map_base || offset >= map_len) return;
     if (length > map_len - offset) length = map_len - offset;
+    if (offset < kept_head) {
+        if (offset + length <= kept_head) return;
+        length -= kept_head - offset;
+        offset = kept_head;
+    }
 #ifdef _WIN32
     // A view's pages stay in the working set until Windows wants them. Unlocking pages that are not locked takes them out of
     // it (the call then says ERROR_NOT_LOCKED): they go to the standby list, still the file's, and are there again at a touch.
@@ -207,7 +340,9 @@ void simplebuf8::release()
 {
     if (map_base) {
 #ifdef _WIN32
-        UnmapViewOfFile(map_base);
+        if (pieces.empty()) UnmapViewOfFile(map_base);
+        for (const auto &[piece, memory] : pieces) memory ? VirtualFree(piece, 0, MEM_RELEASE) : UnmapViewOfFile(piece);
+        pieces.clear();
         if (map_h1) CloseHandle(static_cast<HANDLE>(map_h1));
         if (map_h0) CloseHandle(static_cast<HANDLE>(map_h0));
 #else
@@ -224,6 +359,7 @@ void simplebuf8::release()
     ptr = nullptr; sz = 0; mask = 0;
     map_base = nullptr; map_len = 0; map_fd = -1; map_h0 = nullptr; map_h1 = nullptr;
     map_locked = false;
+    kept_head = 0;
 }
 
 simplebuf8::~simplebuf8()
@@ -238,6 +374,8 @@ void simplebuf8::steal(simplebuf8 &o)
     prefer_file_backed = o.prefer_file_backed;
     map_base = o.map_base; map_len = o.map_len; map_fd = o.map_fd; map_h0 = o.map_h0; map_h1 = o.map_h1;
     map_locked = o.map_locked;
+    kept_head = std::exchange(o.kept_head, 0);
+    pieces = std::exchange(o.pieces, {});
     o.ptr = nullptr; o.sz = 0; o.mask = 0;
     o.map_base = nullptr; o.map_len = 0; o.map_fd = -1; o.map_h0 = nullptr; o.map_h1 = nullptr;
     o.map_locked = false;

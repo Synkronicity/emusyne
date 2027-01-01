@@ -3,6 +3,8 @@
 #include <memory>
 #include <string>
 
+struct disc_layout;
+
 // A game disc's image as its plain bytes, whatever file holds them: an .iso as it is, or one compressed a block at
 // a time, whose blocks it decompresses as they are read.
 //   CCI (CCIM): 2048-byte blocks, each LZ4 or stored; split ones as NAME.1.cci, NAME.2.cci, ... each its own image.
@@ -26,7 +28,9 @@ public:
         (void)most_bytes;
         return false;
     }
-    // "ISO", "CCI", "CSO", "ZSO" or "CHD".
+    // Where its bytes are, for one that is files side by side (a folder's): none for the others.
+    [[nodiscard]] virtual std::shared_ptr<const disc_layout> layout() const { return {}; }
+    // "ISO", "CCI", "CSO", "ZSO", "CHD" or "folder".
     [[nodiscard]] virtual const char *kind() const = 0;
 };
 

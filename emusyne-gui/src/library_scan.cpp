@@ -34,6 +34,7 @@
 #include "qcow2_host.h"
 #include "disc_image.h"
 #include "helpers/fatx/xbox360_content.h"
+#include "folder_disc.h"
 #include "xbox360_game_content.h"
 #include "xiso_loader.h"
 
@@ -414,6 +415,9 @@ bool library_scanner::scan(const library_request &request, cached &out) {
         }
         if (is_machine(ext)) { add_machine(path.string()); continue; }
         if (is_xbox_disk(ext)) { add_xbox_disk(path.string()); continue; }
+        // A game's files in a folder: listed by the program it starts with, under the folder's name; its other programs are not.
+        const bool program = ext_is(ext, ".xex") || ext_is(ext, ".xbe");
+        if (program && game_files_folder(path).empty()) continue;
         // A hard disk xemu keeps raw (.bin, .img, .raw), by its contents: those extensions are other systems' tracks
         // and dumps too.
         if (is_track(ext) && !ext_is(ext, ".sub") && in_family(request, jsm::systems::XBOX) &&
@@ -433,8 +437,8 @@ bool library_scanner::scan(const library_request &request, cached &out) {
         for (size_t m = 0; !runs && m < modes.size(); ++m)
             if (accepts(*modes[m], ext)) runs = modes[m];
         if (!runs) continue;
-        const std::string where = place(path, fi);
-        list.push_back({path.stem().string(), path.string(),
+        const std::string where = place(program ? path.parent_path() : path, fi);
+        list.push_back({(program ? path.parent_path().filename() : path.stem()).string(), path.string(),
                         std::string(runs->label) + (where.empty() ? "" : "  ·  " + where), runs->system, false,
                         AppSettings::usage_path(path.string().c_str())});
     } catch (const std::exception &) {

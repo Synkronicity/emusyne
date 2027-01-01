@@ -81,6 +81,7 @@ enum CHD_LOAD_MODE {
     CHD_AUTO = 5,
 };
 
+struct disc_layout;
 struct multi_file_set {
     std::vector<read_file_buf> files{};
 
@@ -93,6 +94,7 @@ struct multi_file_set {
     CHD_LOAD_MODE chd_mode{CHD_TO_DISC};
     disc_reader disc_rd{};
     std::shared_ptr<void> disc_source;
+    std::shared_ptr<const disc_layout> disc_files; // of a disc that is a folder's files side by side
     u8 *nvram{};
     u64 nvram_bytes{};
 

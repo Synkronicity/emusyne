@@ -123,6 +123,7 @@ void multi_file_set::clear() {
     disc_image.release();
     disc_rd = {};
     disc_source.reset();
+    disc_files.reset();
     nvram = nullptr;
     nvram_bytes = 0;
 }
