@@ -358,6 +358,7 @@ struct engine {
     // direct tier and MIR). A JIT is judged by a span's time less its compiles (the bench lines
     // beside XBOX360_STATE_HASH's hashes).
     std::atomic<u64> compile_ns{0};
+    std::atomic<u64> build_ns{0}; // of it: blocks built as they are first run, on the thread that runs them (build, build_native)
     // The physical pages a block or a trace has been made from since their last invalidation (a bit each, 4 GB
     // of physical addresses): machine::code_page_first is asked at a page's first (note_built).
     std::unique_ptr<std::atomic<u64>[]> built_pages{new std::atomic<u64>[(1u << 20) / 64]{}};

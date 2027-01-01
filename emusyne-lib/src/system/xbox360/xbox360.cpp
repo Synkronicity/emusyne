@@ -6501,14 +6501,21 @@ void core::rt_hitch(u64 now) {
             std::fprintf(stderr, " t%u %.0f%%/%.1f", t,
                          100.0 * static_cast<double>(perf_run_ticks[t].load(std::memory_order_relaxed) - hitch_run[t]) / hz / std::max(wall, 1e-9),
                          PPC::jit::cycle_tally ? static_cast<double>(rt_tally(t, now) - hitch_cycles[t]) / std::max(wall, 1e-9) / 1e9 : 0.0);
-        std::fprintf(stderr, "; GPU %.0f ms, ring %.0f ms (%.0f waiting for the renderer); %llu draws, the picture before %llu, %llu of a scene in a row\n", static_cast<double>(gpu - hitch_gpu) / 1e6,
+        std::fprintf(stderr, "; GPU %.0f ms, ring %.0f ms (%.0f waiting for the renderer); %llu draws, the picture before %llu, %llu of a scene in a row; %.0f ms compiling guest code (%.0f of them blocks at their first run), %llu memory faults (%llu pages mapped)\n", static_cast<double>(gpu - hitch_gpu) / 1e6,
                      static_cast<double>(ring - hitch_ring) / hz * 1e3, static_cast<double>(ring_wait - hitch_ring_wait) / hz * 1e3,
                      static_cast<unsigned long long>(xenos_gpu.cp.draws_done.load(std::memory_order_relaxed) - hitch_draws), static_cast<unsigned long long>(hitch_draws_before),
-                     static_cast<unsigned long long>(hitch_scene_run));
+                     static_cast<unsigned long long>(hitch_scene_run), static_cast<double>(ci.compile_ns.load(std::memory_order_relaxed) - hitch_compile) / 1e6,
+                     static_cast<double>(ci.build_ns.load(std::memory_order_relaxed) - hitch_build) / 1e6,
+                     static_cast<unsigned long long>(PPC::host_mmu::counters().faults - hitch_faults),
+                     static_cast<unsigned long long>(PPC::host_mmu::counters().read_maps + PPC::host_mmu::counters().write_maps - hitch_maps));
     }
     {
         const u64 draws = xenos_gpu.cp.draws_done.load(std::memory_order_relaxed);
         hitch_scene_run = hitch_draws_before >= 150 ? hitch_scene_run + 1 : 0; // (the pictures before the one that ends here)
+        hitch_compile = ci.compile_ns.load(std::memory_order_relaxed);
+        hitch_build = ci.build_ns.load(std::memory_order_relaxed);
+        const auto mmu = PPC::host_mmu::counters();
+        hitch_faults = mmu.faults, hitch_maps = mmu.read_maps + mmu.write_maps;
         hitch_draws_before = draws - hitch_draws, hitch_draws = draws;
     }
     hitch_gpu = gpu;
