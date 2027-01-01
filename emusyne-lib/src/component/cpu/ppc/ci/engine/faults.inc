@@ -98,9 +98,6 @@ bool engine::window_fault(u32 linear, bool write, bool outside, const u64 *gprs,
     PPC_CI_LONGJMP(*static_cast<decltype(active->jump) *>(tls.jump));
 }
 
-// A fault at a native access site: as the CI's (a RAM page mapped and the access retried, else the
-// instruction left for the interpreter), the guest registers native code held dirty there first
-// written back from the faulting context's registers.
 bool engine::guest_pc_at(u64 native_pc, u64 &guest_pc) {
     if (!lock.try_lock()) return false;
     jit::native_block *nb = nullptr;
@@ -130,6 +127,9 @@ static bool always_accesses(u32 word) {
     return id != op_id::lvrx && id != op_id::lvrxl && id != op_id::stvrx && id != op_id::stvrxl;
 }
 
+// A fault at a native access site: as the CI's (a RAM page mapped and the access retried, else the
+// instruction left for the interpreter), the guest registers native code held dirty there first
+// written back from the faulting context's registers.
 bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs, const u64 *simd, u64 pc) {
     run_state *const active = tls.active;
     lock.lock();

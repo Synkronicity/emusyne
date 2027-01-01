@@ -30,10 +30,10 @@
 #include "render/vk_context.h"
 #include "helpers/test_env.h"
 #include "render/xenos_host_renderer_vk.h"
-#include "system/xbox360/xenos_cp.h"
-#include "system/xbox360/xenos_draw.h"
-#include "system/xbox360/xenos_dump.h"
-#include "system/xbox360/xenos_tiling.h"
+#include "system/xbox360/gpu/xenos_cp.h"
+#include "system/xbox360/gpu/xenos_draw.h"
+#include "system/xbox360/gpu/xenos_dump.h"
+#include "system/xbox360/gpu/xenos_tiling.h"
 #define XXH_INLINE_ALL
 #include "vendor/xxhash/xxhash.h"
 #if !defined(_WIN32)

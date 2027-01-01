@@ -6,7 +6,7 @@
 #include <vector>
 
 #include "helpers/int.h"
-#include "system/xbox360/xenos_ucode.h"
+#include "system/xbox360/gpu/xenos_ucode.h"
 
 // Xenos microcode to SPIR-V, as NV2X's programs are made (nvxx_program_spirv.cpp): a precompiled
 // skeleton (shaders/xenos.vert, xenos.frag) whose xenos_generated() body is replaced by calls to its

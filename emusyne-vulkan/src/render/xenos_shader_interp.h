@@ -4,7 +4,7 @@
 #include <vector>
 
 #include "helpers/int.h"
-#include "system/xbox360/xenos_ucode.h"
+#include "system/xbox360/gpu/xenos_ucode.h"
 
 // Xenos's shader interpreter, the CPU's half (the owner's idea, 2026-12-11: no draw left out while
 // its own pipeline is built): a parsed program's steps (UCODE::step) as the fixed-size records the

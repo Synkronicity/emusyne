@@ -1,10 +1,10 @@
-// The EDRAM link (system/xbox360/xenos_edram.h) driven as libxenon's edram.c and the 1888 kernel drive
+// The EDRAM link (system/xbox360/gpu/xenos_edram.h) driven as libxenon's edram.c and the 1888 kernel drive
 // it: the daughter die's register bus, 0x5002's 17 bits, the chips' and the GPU lanes' samples at
 // each phase (libxenon's recorded eye), the chips' setting that eye gives (0x2FCB, libxenon's note),
 // RB_EDRAM_TIMING reporting the link trained, and the CRC ports' slots.
 #include <cstdio>
 
-#include "system/xbox360/xenos_edram.h"
+#include "system/xbox360/gpu/xenos_edram.h"
 
 namespace {
 

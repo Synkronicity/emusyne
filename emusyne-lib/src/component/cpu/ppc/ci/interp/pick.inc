@@ -151,7 +151,6 @@ template<bool SF> handler pick_bc_modes(u32 bo, u32 kind, bool lk, bool keyed) {
 #undef PICK_COND
 }
 
-// The cell for op at cia, or false where this CI has none (the interpreter runs it).
 // Whether an instruction can be an I/O cell: a plain integer load or store (access_of's), where the
 // CI's fast accesses are on. Only these are demoted (engine::demote) or built as I/O cells: an I/O
 // flag on anything else (an FP, VMX or cache instruction that reached a device, or another

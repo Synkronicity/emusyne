@@ -1,3 +1,4 @@
+// The cell for op at cia, or false where this CI has none (the interpreter runs it).
 bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false, bool keyed = false) {
     const op_entry *e = decode(op);
     if (!e) return false;

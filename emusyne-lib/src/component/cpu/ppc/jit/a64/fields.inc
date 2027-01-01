@@ -99,9 +99,6 @@
     void use(u32 key, bool write) {
         if (L.census) ++(write ? use_w : use_r)[key];
     }
-    // A call into C (blr D0, its arguments set), counted by kind under the census in the run state's
-    // calls (0 a device's access, 1 the time base, 2 the interpreter's handler, 3 a host call). T4
-    // is free here: scratch, and the call clobbers it.
     // After a call that gave the run state to go on in, or 1 (called_out): x22 written only for another, as a kick between the
     // call's return and here may have moved it itself.
     void go_on_in() {
@@ -109,6 +106,9 @@
         a.mov(RS, 0);
         a.bind(same, a.pos());
     }
+    // A call into C (blr D0, its arguments set), counted by kind under the census in the run state's
+    // calls (0 a device's access, 1 the time base, 2 the interpreter's handler, 3 a host call). T4
+    // is free here: scratch, and the call clobbers it.
     void call_c(u32 kind) {
         if (L.census) {
             a.ldr_off(T4, RS, L.rs_calls + 8 * kind, 8);

@@ -30,9 +30,9 @@
 #include "render/xenos_recorder_vk.h"
 #include "render/xenos_shader_interp.h"
 #include "render/xenos_shader_spirv.h"
-#include "system/xbox360/xenos_shader_scan.h"
-#include "system/xbox360/xenos_draw.h"
-#include "system/xbox360/xenos_dump.h"
+#include "system/xbox360/gpu/xenos_shader_scan.h"
+#include "system/xbox360/gpu/xenos_draw.h"
+#include "system/xbox360/gpu/xenos_dump.h"
 
 struct zpd_reused;    // (xenos_zpd_reuse.h: a test's)
 class zpd_reuse_test;

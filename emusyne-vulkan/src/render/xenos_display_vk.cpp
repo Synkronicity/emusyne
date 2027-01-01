@@ -8,8 +8,8 @@
 
 #include "render/vk_context.h"
 #include "render/vk_external_memory.h"
-#include "system/xbox360/xenos_cp.h"
-#include "system/xbox360/xenos_texture.h"
+#include "system/xbox360/gpu/xenos_cp.h"
+#include "system/xbox360/gpu/xenos_texture.h"
 #include "vma/vk_mem_alloc.h"
 #include "render/xenos_recorder_calls_vk.h"
 #ifdef __APPLE__

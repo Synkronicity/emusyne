@@ -1,3 +1,92 @@
+void xenos_renderer::unready_plan(const X::command_list &commands, std::vector<u8> &may_leave) {
+    ++batches_drawn;
+    if (!leave_out_unready) {
+        // Off, it costs nothing; turned on, it knows a surface again after REMADE_TIMES resolves.
+        if (!resolved_to.empty()) resolved_to.clear(), target_remade.clear();
+        return;
+    }
+    // Bounded: a game that streams its surfaces' addresses would grow it (those of old batches are no use).
+    if (resolved_to.size() > 4096) std::erase_if(resolved_to, [&](const auto &r) { return batches_drawn - r.second.batch > REMADE_WITHIN; });
+    const auto target_of = [](const X::command_note &c) { return c.source == 4 ? (c.depth & 0xfff) | 0x10000 : c.colors[c.source & 3] & 0xfffu; };
+    std::vector<u8> goes_to(commands.size(), 0);
+    for (size_t n = 0; n < commands.size(); ++n) {
+        const auto &c = commands.note(n);
+        if (!c.copies) continue;
+        remade &r = resolved_to[commands[n].reg(CTX::RB_COPY_DEST_BASE)];
+        const bool often = r.times >= REMADE_TIMES && batches_drawn - r.batch <= REMADE_WITHIN;
+        r.times = batches_drawn - r.batch <= REMADE_WITHIN ? r.times + 1 : 1;
+        r.batch = batches_drawn;
+        goes_to[n] = often;
+        target_remade[target_of(c)] = often;
+    }
+    if (batches_drawn <= LEAVE_OUT_AFTER) return;
+    may_leave.assign(commands.size(), 0);
+    // From the end: each target's next resolve after a draw.
+    std::unordered_map<u32, bool> next;
+    const auto remade_target = [&](u32 target, bool unknown) {
+        if (const auto f = next.find(target); f != next.end()) return f->second;
+        const auto last = target_remade.find(target);
+        return last == target_remade.end() ? unknown : last->second;
+    };
+    for (size_t n = commands.size(); n-- > 0;) {
+        const auto &c = commands.note(n);
+        if (c.what == X::render_command::kind::resolve) {
+            if (c.copies) next[target_of(c)] = goes_to[n];
+        } else if (c.draws()) {
+            // (A depth target never resolved is this picture's own; a colour target never seen resolved is not known.)
+            bool may = remade_target((c.depth & 0xfff) | 0x10000, true);
+            for (u32 i = 0; i < 4 && may; ++i)
+                if (c.targets >> i & 1) may = remade_target(c.colors[i] & 0xfff, false);
+            may_leave[n] = may;
+        }
+    }
+}
+
+// XBOX360_TARGET_DUMP=folder,n,...: a draw's single-sampled depth target as its depth (floats) and
+// stencil, and its first colour target if 8:8:8:8, copied out before it draws.
+template <typename F>
+void xenos_renderer::dump_targets(VkCommandBuffer cb, in_flight &slot, u32 draw, target *colour, target *zt, F &&end_pass) {
+    in_flight::target_dump d;
+    d.draw = draw;
+    end_pass();
+    const VkAccessFlags ds = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    const VkPipelineStageFlags tests = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    if (zt && zt->samples == VK_SAMPLE_COUNT_1_BIT && depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT &&
+        make_buffer(VkDeviceSize{4} * zt->width * zt->height, VK_BUFFER_USAGE_TRANSFER_DST_BIT, d.depth) &&
+        make_buffer((VkDeviceSize{zt->width} * zt->height + 3) & ~VkDeviceSize{3}, VK_BUFFER_USAGE_TRANSFER_DST_BIT, d.stencil)) {
+        d.width = zt->width, d.height = zt->height;
+        target_barrier(cb, *zt, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ds,
+                      VK_ACCESS_TRANSFER_READ_BIT, tests, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkBufferImageCopy r{};
+        r.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+        r.imageExtent = {zt->width, zt->height, 1};
+        vkCmdCopyImageToBuffer(cb, zt->img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.depth.handle, 1, &r);
+        r.imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+        vkCmdCopyImageToBuffer(cb, zt->img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.stencil.handle, 1, &r);
+        target_barrier(cb, *zt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                      VK_ACCESS_TRANSFER_READ_BIT, ds, VK_PIPELINE_STAGE_TRANSFER_BIT, tests);
+    }
+    const bool half = colour && colour->img.format == VK_FORMAT_R16G16B16A16_SFLOAT;
+    const bool f32 = colour && colour->img.format == VK_FORMAT_R32G32B32A32_SFLOAT;
+    const bool unorm16 = colour && colour->img.format == VK_FORMAT_R16G16B16A16_UNORM;
+    if (colour && colour->samples == VK_SAMPLE_COUNT_1_BIT && (colour->img.format == TARGET_FORMAT || colour->img.format == PACKED10_FORMAT || half || f32 || unorm16) &&
+        make_buffer(VkDeviceSize{f32 ? 16u : half || unorm16 ? 8u : 4u} * colour->width * colour->height, VK_BUFFER_USAGE_TRANSFER_DST_BIT, d.colour)) {
+        d.colour_width = colour->width, d.colour_height = colour->height, d.colour_half = half, d.colour_f32 = f32;
+        d.colour_gamma16 = unorm16;
+        d.colour_packed10 = colour->img.format == PACKED10_FORMAT;
+        const VkAccessFlags ca = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        image_barrier(cb, colour->img.handle, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ca,
+                      VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkBufferImageCopy r{};
+        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        r.imageExtent = {colour->width, colour->height, 1};
+        vkCmdCopyImageToBuffer(cb, colour->img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.colour.handle, 1, &r);
+        image_barrier(cb, colour->img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                      VK_ACCESS_TRANSFER_READ_BIT, ca, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+    }
+    slot.dumps.push_back(std::move(d));
+}
+
 bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &stores, std::string &error) {
     render_jitter();
     stores.clear();

@@ -19,7 +19,7 @@
 #include "render/host_display.h"
 
 #include "render/xenos_renderer_vk.h"
-#include "system/xbox360/xenos_cp.h"
+#include "system/xbox360/gpu/xenos_cp.h"
 
 struct vk_context;
 
