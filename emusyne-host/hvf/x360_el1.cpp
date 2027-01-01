@@ -676,7 +676,7 @@ void prepare_workers() {
                 return rc;
             }, nullptr);
             thread_placement::place(-1, 0);
-            if (entered < 0) std::fprintf(stderr, "[el1-x360] worker %u could not enter the VM\n", k);
+            if (entered < 0 && !abandoned_reason()) std::fprintf(stderr, "[el1-x360] worker %u could not enter the VM\n", k);
         });
 #if !defined(__APPLE__)
     // Every worker set up before the machine's VP first runs (see above).

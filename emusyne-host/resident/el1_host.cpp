@@ -179,7 +179,7 @@ void invalidate_linear_memory(uint32_t) {}
 bool available() { return whp::available(); }
 bool shutdown() { return whp::shutdown(); }
 void mark_process_layout() {}
-bool restartable() { return !whp::initialized(); }
+bool restartable() { return !whp::initialized() && !whp::abandoned_reason(); } // (a guest left mid-run may hold what the next needs)
 
 int enter(int (*fn)(void *), void *arg) {
     static uint64_t prepared{};
@@ -211,9 +211,7 @@ int enter(int (*fn)(void *), void *arg) {
 
 void note_progress() { whp::note_progress(); }
 const char *abandoned_reason() { return whp::abandoned_reason(); }
-void abandon_guest(const char *reason) {
-    std::fprintf(stderr, "[el1] the guest left as it runs (%s): not supported by this runtime, its vCPUs run on\n", reason);
-}
+void abandon_guest(const char *reason) { whp::abandon(reason, 1000); }
 
 namespace {
 // The host interface's table, over WHP's own API.

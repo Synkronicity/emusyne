@@ -2592,13 +2592,43 @@ void note_progress() { progress_marks = progress_marks + 1; }
 namespace {
 std::atomic<bool> guest_abandoned{};
 char abandon_reason[384];
-void note_abandoned(const char *reason) {
-    static std::once_flag once;
-    std::call_once(once, [&] {
-        std::snprintf(abandon_reason, sizeof abandon_reason, "%s", reason);
-        guest_abandoned.store(true, std::memory_order_release);
-    });
+std::atomic<unsigned> runs_inside{}; // threads between the start of a run and its end
+// Every VP's thread asked to end its run: its cancel, and its event where it sleeps outside the VM. Each looks at guest_abandoned
+// before it enters again.
+std::mutex asking; // no cancel meets the partition as it goes (shutdown)
+void ask_all_out() {
+    const std::lock_guard alone(asking);
+    if (!state.initialized) return;
+    for (unsigned v = 0; v != max_vps; ++v) {
+        if (v && !vp_slots[v].created) continue;
+        WHvCancelRunVirtualProcessor(state.partition, v, 0);
+        vp_slots[v].woken.store(true, std::memory_order_seq_cst);
+        if (vp_slots[v].event) SetEvent(vp_slots[v].event);
+    }
 }
+// The guest is left mid-run, by one VP that cannot go on or from outside: no other goes on either.
+void note_abandoned(const char *reason) {
+    static std::atomic<bool> noted{};
+    if (noted.exchange(true)) return;
+    std::snprintf(abandon_reason, sizeof abandon_reason, "%s", reason);
+    guest_abandoned.store(true, std::memory_order_seq_cst);
+    ask_all_out();
+}
+}
+
+unsigned abandon(const char *reason, unsigned patience_ms) {
+    const unsigned inside = runs_inside.load();
+    const uint64_t began = GetTickCount64();
+    note_abandoned(reason);
+    // (Asked again until all are out: a cancel that meets a thread between two runs, or a wake before its sleep, can be lost.)
+    while (runs_inside.load() && GetTickCount64() - began < patience_ms) {
+        Sleep(1);
+        ask_all_out();
+    }
+    const unsigned left = runs_inside.load();
+    std::fprintf(stderr, "[whp] the guest left from outside (%s): %u of %u VPs out of the VM after %llu ms\n", reason, inside - std::min(inside, left), inside,
+                 static_cast<unsigned long long>(GetTickCount64() - began));
+    return left;
 }
 
 const char *abandoned_reason() {
@@ -2693,9 +2723,12 @@ int enter(int (*fn)(void *), void *arg) {
         bool returned{};
         ~abandon_on_failure() {
             if (!returned) note_abandoned("its run in the VM stopped where WHP cannot follow (the [whp] lines say where)");
+            runs_inside.fetch_sub(1);
         }
     } running;
+    runs_inside.fetch_add(1);
     for (;;) {
+        if (guest_abandoned.load(std::memory_order_acquire)) return -1;
         WHV_RUN_VP_EXIT_CONTEXT out{};
         // A kick that came while this VP was outside its run (a host service): its cancel may have found nothing to stop.
         if (own_vm_side_holds_tables()) {
@@ -3030,7 +3063,10 @@ bool add_runtime_modules() {
 }
 
 bool shutdown() {
-    if (state.running) return false;
+    // (A guest left mid-run: the other VPs' threads are on their way out.)
+    for (const uint64_t began = GetTickCount64(); guest_abandoned.load() && runs_inside.load() && GetTickCount64() - began < 1000;) Sleep(1);
+    if (state.running || runs_inside.load()) return false;
+    const std::lock_guard alone(asking);
     if (dynamic.calibration.unreported && console_diagnostics && dynamic.hz)
         std::fprintf(stderr, "[whp-hybrid] resident counter offset=%lld (VP register said %lld, "
                              "host call %.1f us)\n", static_cast<long long>(dynamic.calibration.offset),
