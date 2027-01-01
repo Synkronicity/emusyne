@@ -20,6 +20,13 @@ extern bool (*qcow2_disk_before)(qcow2_disk_steps step);
 bool qcow2_disk_attach(multi_file_set *mfs, const char *path, const char *what, bool session_only,
                        std::string &note, std::string &error);
 bool qcow2_disk_in_place(const disc_reader &reader);
+// The machine's writes to such a disk from `from` on: how many since it was first asked about that place, and how long ago the last
+// was. From any thread. Nothing (no writes) for another reader.
+struct disk_writes {
+    u64 count{};
+    f64 quiet_seconds{};
+};
+disk_writes qcow2_disk_writes(const disc_reader &reader, u64 from);
 // Every disk open and written in place, whole on the host's disk as this returns: what the machine wrote until now, the image's
 // tables, a flush of its file. From any thread, the machine running or not: the app is told to end.
 struct disks_saved {

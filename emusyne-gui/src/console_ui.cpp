@@ -1558,7 +1558,7 @@ void console_ui::render_surround_question(imgui_emusyne_app &app) {
 
 int console_ui::notice_panel_frame(imgui_emusyne_app &app, notice_panel &panel, bool open, const char *title,
                                    const std::string &body, const std::vector<std::string> &answers,
-                                   const char *back, float progress, const std::string &progress_text) {
+                                   const char *back, float progress, const std::string &progress_text, int back_answer) {
     if (!open) {
         // Closed, or the full GUI's window has it: the game plays again as it was. One that kept running
         // (online) waits all the same for the buttons that answered to come up before it sees the pads again.
@@ -1633,7 +1633,7 @@ int console_ui::notice_panel_frame(imgui_emusyne_app &app, notice_panel &panel, 
     const int clicked = clickable_hints(dl, {x, b.y - 50 * s}, s, {{"A", "Choose"}, {"B", back}}, !first);
     if (first) return -1;
     if (chosen || clicked == 0) return panel.focus;
-    if (nav.back || clicked == 1) return count - 1;
+    if (nav.back || clicked == 1) return back_answer >= 0 ? back_answer : count - 1;
     return -1;
 }
 
@@ -1681,7 +1681,8 @@ void console_ui::render_app_notice(imgui_emusyne_app &app) {
     static const imgui_emusyne_app::app_notice none{};
     const imgui_emusyne_app::app_notice &n = open ? app.app_notices.front() : none;
     const int chosen = notice_panel_frame(app, app_notice_panel, open, n.title.c_str(), n.text, n.answers,
-                                          n.answers.size() > 1 ? n.answers.back().c_str() : "Close", n.progress, n.progress_text);
+                                          n.back >= 0 ? "Close" : n.answers.size() > 1 || n.progress >= 0.0f ? n.answers.back().c_str() : "Close",
+                                          n.progress, n.progress_text, n.back);
     if (chosen < 0) return;
     app_notice_panel.shown = false; // the next one, if any, starts as its own (the game stays paused for it)
     app.answer_app_notice(chosen);
@@ -1812,6 +1813,25 @@ void console_ui::render_x360_content(imgui_emusyne_app &app, ImDrawList *dl, flo
     if (chosen >= 0) page.choose_row(app, rows[static_cast<size_t>(chosen)]);
 }
 
+// ── An Xbox 360 game's earlier saves ("Protect my saves") ────────────────────────
+
+void console_ui::render_x360_saves(imgui_emusyne_app &app, ImDrawList *dl, float s, const nav_input &nav, float x0, float y0, float x1, float y1) {
+    using row_t = xbox360_saves_page::row;
+    xbox360_saves_page &page = app.xbox360_saves;
+    const std::vector<row_t> rows = page.rows(app);
+    std::vector<list_row> shown;
+    for (const row_t &row : rows)
+        shown.push_back({row.kind == row_t::heading ? list_row::heading : row.kind == row_t::note ? list_row::note : list_row::choice, row.label, row.value, false});
+    const int chosen = choice_list(dl, s, nav, x0, y0, x1, y1, shown, content_focus, content_scroll, 34, page.message, page.failed);
+    const row_t *const at = content_focus >= 0 && content_focus < static_cast<int>(rows.size()) ? &rows[static_cast<size_t>(content_focus)] : nullptr;
+    const bool is_switch = at && at->kind == row_t::protect;
+    draw_footer(dl, s, {{"B", "Back"}, {"A", is_switch ? "Change" : "Go back to these"}});
+    if (is_switch && (nav.left || nav.right)) page.step_protect(app, nav.left ? -1 : 1);
+    if (chosen < 0) return;
+    if (rows[static_cast<size_t>(chosen)].kind == row_t::protect) page.step_protect(app, 1);
+    else page.choose(app, rows[static_cast<size_t>(chosen)].index);
+}
+
 // ── The Xbox 360's hard drive and the games on it ────────────────────────────────
 
 void console_ui::open_x360_drive(imgui_emusyne_app &app, screen back) {
@@ -1871,9 +1891,7 @@ void console_ui::render_x360_drive(imgui_emusyne_app &app, ImDrawList *dl, float
     } else drive_take_off = -1;
     if (nav.back) {
         if (page.view == page_t::view_t::drive) {
-            current = drive_back;
-            settings_focus = 0;
-            list_scroll = 0;
+            current = drive_back; // (the settings as they were left)
             return;
         }
         page.show(app, page_t::view_t::drive);
@@ -2652,6 +2670,7 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
         if (family && std::string_view(family->id.value) == "xbox360") {
             rows.push_back({settings_row::heading, "Hard drive"});
             rows.push_back({settings_row::x360_drive, "Hard drive and its games"});
+            rows.push_back({settings_row::x360_protect, "Protect my saves"});
         }
         add_options(false);
         if (family && std::string_view(family->id.value) == "xbox") {
@@ -3509,6 +3528,7 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
         if (app.fsys) show_toast("The game playing now keeps this until it starts again");
         break;
     }
+    case settings_row::x360_protect: app.settings.set<setting::protect_x360_saves>(!app.settings.get<setting::protect_x360_saves>()); break;
     case settings_row::x360_drive:
         if (step) return;
         if (settings_live || app.fsys) {
@@ -3701,6 +3721,7 @@ static std::string setting_value(imgui_emusyne_app &app, const console_ui::setti
     case console_ui::settings_row::hotkey: return hotkey_name(row_binding(app.settings, row.action));
     case console_ui::settings_row::lightgun_border: return lightgun_border_names[app.settings.get_lightgun_border()];
     case console_ui::settings_row::xbox_saves: return app.fsys ? "After the game" : "";
+    case console_ui::settings_row::x360_protect: return app.settings.get<setting::protect_x360_saves>() ? "On" : "Off";
     case console_ui::settings_row::x360_drive: {
         const std::string path = xbox360_drive_page::drive_in_use(app);
         return path.empty() ? std::string("None yet") : std::filesystem::path(path).filename().string();
@@ -4059,6 +4080,10 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
                 case bios_status::unchecked: break;
                 }
             }
+        } else if (row.kind == settings_row::x360_protect) {
+            help = "Backs up your saves and profile before each run of a game and each time it saves, and keeps the newest 10 of each. If a game "
+                   "doesn't close properly, its next start asks whether to go back to the last good save. Earlier saves, in a game's menu, goes "
+                   "back at any time, and can turn this on or off for that game.";
         } else if (row.kind == settings_row::x360_drive) {
             help = app.fsys ? "Quit the game first: a running Xbox 360 has its hard drive to itself."
                             : "Choose the hard drive your Xbox 360 games play on, or make a new one. Install arcade games and demos on it, "
@@ -5456,6 +5481,12 @@ void console_ui::render(imgui_emusyne_app &app) {
         render_x360_content(app, dl, s, nav, vp->Pos.x + 16 * s, vp->Pos.y + 100 * s, vp->Pos.x + vp->Size.x - 16 * s,
                             vp->Pos.y + vp->Size.y - 64 * s);
         break;
+    case screen::x360_saves:
+        if (nav.back) { current = screen::games; break; }
+        draw_header(dl, s, "Earlier saves", content_game.c_str(), -1);
+        render_x360_saves(app, dl, s, nav, vp->Pos.x + 16 * s, vp->Pos.y + 100 * s, vp->Pos.x + vp->Size.x - 16 * s,
+                          vp->Pos.y + vp->Size.y - 64 * s);
+        break;
     case screen::x360_drive:
         render_x360_drive(app, dl, s, nav, vp->Pos.x + 16 * s, vp->Pos.y + 100 * s, vp->Pos.x + vp->Size.x - 16 * s,
                           vp->Pos.y + vp->Size.y - 64 * s);
@@ -5504,6 +5535,7 @@ void console_ui::render_game_menu(imgui_emusyne_app &app, const nav_input &nav) 
     std::vector<std::pair<game_action, const char *>> items{{game_action::play, "Play"},
                                                             {game_action::favorite, menu.favorite ? "Not a favorite" : "Favorite"}};
     if (x360 && !menu.game.machine) items.emplace_back(game_action::content, "Updates and DLC");
+    if (x360 && !menu.game.machine) items.emplace_back(game_action::saves, "Earlier saves");
     if (x360) items.emplace_back(game_action::drive, "Hard drive");
     items.emplace_back(game_action::settings, "Settings");
     const int count = static_cast<int>(items.size());
@@ -5565,6 +5597,13 @@ void console_ui::render_game_menu(imgui_emusyne_app &app, const nav_input &nav) 
     switch (action) {
     case game_action::play: launch(app, of.game); break;
     case game_action::content: open_x360_content(app, of.game); break;
+    case game_action::saves:
+        app.xbox360_saves.open(app, of.game.path);
+        content_game = of.game.label;
+        content_focus = 0;
+        content_scroll = 0;
+        current = screen::x360_saves;
+        break;
     case game_action::drive: open_x360_drive(app, screen::games); break;
     case game_action::settings:
         current = screen::settings;

@@ -1074,6 +1074,13 @@ if(BUILD_TESTING AND TARGET emusyne-gui AND NOT ANDROID)
     set_source_files_properties(src/system-tests/xbox360_content_tests.cpp PROPERTIES COMPILE_OPTIONS "-Werror")
     add_test(NAME xbox360-content COMMAND xbox360-content-tests ${CMAKE_CURRENT_BINARY_DIR}/xbox360-content)
     set_tests_properties(xbox360-content PROPERTIES LABELS "xbox360;gui;offline" TIMEOUT 60)
+    # "Protect my saves": a 360 drive's saves copied before a run, and put back.
+    add_executable(xbox360-save-backups-tests src/system-tests/xbox360_save_backups_tests.cpp)
+    target_link_libraries(xbox360-save-backups-tests PRIVATE emusyne-frontend emusyne-lib)
+    target_include_directories(xbox360-save-backups-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+    set_source_files_properties(src/system-tests/xbox360_save_backups_tests.cpp PROPERTIES COMPILE_OPTIONS "-Werror")
+    add_test(NAME xbox360-save-backups COMMAND xbox360-save-backups-tests ${CMAKE_CURRENT_BINARY_DIR}/xbox360-save-backups)
+    set_tests_properties(xbox360-save-backups PROPERTIES LABELS "xbox360;offline" TIMEOUT 60)
 endif()
 
 # The programs that need a core this build may leave out (EMUSYNE_CORES): not among unlisted-tests then, their tests disabled.
@@ -1103,3 +1110,4 @@ emusyne_test_needs(input-record-smoke input-record-smoke dreamcast)
 emusyne_test_needs(launch-values-tests launch-values xbox)
 emusyne_test_needs(app-settings-tests app-settings xbox)
 emusyne_test_needs(xbox360-content-tests xbox360-content xbox360)
+emusyne_test_needs(xbox360-save-backups-tests xbox360-save-backups xbox360)

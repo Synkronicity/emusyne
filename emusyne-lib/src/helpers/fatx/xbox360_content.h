@@ -128,6 +128,11 @@ private:
     [[nodiscard]] bool next_block(u32 block, u32 &next, std::string &error) const;
 };
 
+// Whether a package is whole, of either kind: the read-only one (a download's), or a console's own (a saved game's, a profile's), which
+// keeps two of each hash table and says in the one above which is in use. The header against its content ID, the top table against the
+// descriptor, and every block in use against its hash. A save cut off in the middle does not pass.
+[[nodiscard]] bool check_package(const reader &read, u64 size, std::string &error);
+
 // What a package of a title's content is: a title update, downloadable content, or the title itself. A title
 // update's also the versions its default.xexp patches from and to.
 struct content_info {

@@ -152,7 +152,7 @@ struct console_ui {
                       pad_player, keyboard_player, mouse_port, mouse_gun_replace, port_device, port_layout_reset, deck_rumble, invert_y, stick_dead_zone, trigger_dead_zone,
                       game_input_flag, game_input_percent, memory_card, memory_card_new, memory_card_eject,
                       bios_folder, bios_file, bios_find, games_folder, games_folder_add, window_mode, vrr_display, snap_refresh, full_gui, picture_window, notify_updates, perf_log, inspector_memory, save_report, hotkeys, hotkey,
-                      xbox_saves, xbox_disk, xbox_disk_new, xbox_disk_own, xbox_hardware, x360_drive, systems, system, systems_all, systems_none,
+                      xbox_saves, xbox_disk, xbox_disk_new, xbox_disk_own, xbox_hardware, x360_drive, x360_protect, systems, system, systems_all, systems_none,
                       lightgun_border,
                       mic_enabled, mic_mode, mic_indicator, mic_input, mic_gain, mic_level, voice_input, voice_output,
                       mapping_all, mapping_type, map_type_choice, map_generic_pad, map_generic_key, map_type_pad,
@@ -190,7 +190,7 @@ struct console_ui {
     void notify(std::string text) { show_toast(std::move(text)); toast_until += 3.0; }
 
 private:
-    enum class screen { home, games, search_all, settings, audio_settings, other_settings, controllers, hotkeys, xbox_saves, x360_content, x360_drive, systems, mapping_all,
+    enum class screen { home, games, search_all, settings, audio_settings, other_settings, controllers, hotkeys, xbox_saves, x360_content, x360_drive, x360_saves, systems, mapping_all,
                         mapping_type };
     struct nav_input {
         bool up{}, down{}, left{}, right{}, accept{}, back{}, tab_prev{}, tab_next{}, alt{}, alt2{};
@@ -342,10 +342,10 @@ private:
     int notice_panel_frame(imgui_emusyne_app &app, notice_panel &panel, bool open, const char *title,
                            const std::string &body, const std::vector<std::string> &answers,
                            const char *back = "Not now",
-                           float progress = -1.0f, const std::string &progress_text = {});
+                           float progress = -1.0f, const std::string &progress_text = {}, int back_answer = -1);
     // A listed game's menu (the games list, the search of every system's): a right click on the game, L3, or the keyboard's menu
     // key. What can be done with it, and its system's settings.
-    enum class game_action : u8 { play, favorite, content, drive, settings };
+    enum class game_action : u8 { play, favorite, content, saves, drive, settings };
     struct game_menu_state {
         bool open{}, first{};  // first: the frame it opens, whose press is not its answer
         game_entry game;       // its own copy: a list may come again under it
@@ -568,6 +568,7 @@ private:
                     const std::vector<list_row> &rows, int &focus, float &scroll, int list_id, const std::string &message, bool failed);
     // The Xbox 360's hard drive and the games installed on it (xbox360_drive_page), from its settings.
     void open_x360_drive(imgui_emusyne_app &app, screen back = screen::settings);
+    void render_x360_saves(imgui_emusyne_app &app, ImDrawList *dl, float s, const nav_input &nav, float x0, float y0, float x1, float y1);
     void render_x360_drive(imgui_emusyne_app &app, ImDrawList *dl, float s, nav_input nav, float x0, float y0, float x1, float y1);
     screen drive_back{screen::settings}; // where B goes from it
     int drive_focus{};
