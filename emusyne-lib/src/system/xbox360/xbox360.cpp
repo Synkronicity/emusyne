@@ -941,6 +941,7 @@ void core::setup_ci() {
         return static_cast<core *>(opaque)->write_checked(ea, size, value, t);
     };
     ci.m = m;
+    ci.make_room();
 }
 
 void core::note_event() {

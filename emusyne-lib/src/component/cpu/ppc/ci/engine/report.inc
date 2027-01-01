@@ -39,8 +39,8 @@ void engine::print_stats() const {
                          "%llu hot exits taken up again (made outside the loop)\n",
                  static_cast<unsigned long long>(s.native_queued), static_cast<unsigned long long>(s.covered_waits),
                  static_cast<unsigned long long>(s.most_queued), static_cast<unsigned long long>(s.hot_rearmed));
-    std::fprintf(stderr, "[ppc-ci] pages traces run on into: %llu lost or changed their mapping (blocks of %llu pages dropped for it), %llu found changed at a compile\n",
-                 static_cast<unsigned long long>(s.mappings_gone), static_cast<unsigned long long>(s.mapping_pages), static_cast<unsigned long long>(s.mappings_missed));
+    std::fprintf(stderr, "[ppc-ci] pages traces run on into: %llu lost or changed their mapping (%llu blocks run on into them; all those of %llu pages dropped for it), %llu found changed at a compile\n",
+                 static_cast<unsigned long long>(s.mappings_gone), static_cast<unsigned long long>(s.mapping_traces), static_cast<unsigned long long>(s.mapping_pages), static_cast<unsigned long long>(s.mappings_missed));
     std::fprintf(stderr, "[ppc-ci] chain ends: %llu kicks, %llu leave_soon, %llu yield exits, %llu event exits; %llu runs (%.0f instructions "
                          "given each), %llu returned with budget left\n",
                  static_cast<unsigned long long>(s.kicks_called), static_cast<unsigned long long>(s.leave_soon_called),
