@@ -18,6 +18,7 @@
 #include "helpers/int.h"
 #include "bios_service.h"
 #include "hotkey_table.h"
+#include "imgui.h"
 #include "key_combination.h"
 #include "library_scan.h"
 
@@ -197,8 +198,8 @@ private:
         bool search{};                     // View: the games list's search, or from the home every system's
         bool favorite{};                   // Menu: the focused system or game a favorite, or not
         bool sort{};                       // R3: the next order of the systems or the games
-        bool content{};                    // L3: the focused Xbox 360 game's title updates and downloads
-        bool step_back{};                  // a right click: a setting's previous value
+        bool content{};                    // L3: the focused game's menu
+        bool step_back{};                  // a right click: a setting's previous value, a game's menu
     };
     // A home tile: a system, or with more than five systems offered, a maker and its systems.
     struct home_item {
@@ -340,6 +341,20 @@ private:
     int notice_panel_frame(imgui_emusyne_app &app, notice_panel &panel, bool open, const char *title,
                            const std::string &body, const std::vector<std::string> &answers,
                            const char *back = "Not now");
+    // A listed game's menu (the games list, the search of every system's): a right click on the game, L3, or the keyboard's menu
+    // key. What can be done with it, and its system's settings.
+    enum class game_action : u8 { play, favorite, content, drive, settings };
+    struct game_menu_state {
+        bool open{}, first{};  // first: the frame it opens, whose press is not its answer
+        game_entry game;       // its own copy: a list may come again under it
+        const core_family_description *family{};
+        bool favorite{};
+        ImVec2 at{};           // its top left corner: at the mouse, or under the game
+        float over{};          // its bottom edge instead, where there is no room under that
+        int focus{};
+    } game_menu;
+    void open_game_menu(const game_entry &game, const core_family_description &f, bool favorite, ImVec2 at, float over);
+    void render_game_menu(imgui_emusyne_app &app, const nav_input &nav);
     bool quit_asked{};                        // B on the first screen: "Quit?" is up
     // A computer's game chosen in this interface alone: the panel that says it needs the full GUI is up.
     const core_family_description *computer_asked{};
@@ -550,8 +565,9 @@ private:
     int choice_list(ImDrawList *dl, float s, const nav_input &nav, float x0, float y0, float x1, float y1,
                     const std::vector<list_row> &rows, int &focus, float &scroll, int list_id, const std::string &message, bool failed);
     // The Xbox 360's hard drive and the games installed on it (xbox360_drive_page), from its settings.
-    void open_x360_drive(imgui_emusyne_app &app);
+    void open_x360_drive(imgui_emusyne_app &app, screen back = screen::settings);
     void render_x360_drive(imgui_emusyne_app &app, ImDrawList *dl, float s, nav_input nav, float x0, float y0, float x1, float y1);
+    screen drive_back{screen::settings}; // where B goes from it
     int drive_focus{};
     float drive_scroll{};
     int drive_take_off{-1};  // the game (its place on the drive) asked about

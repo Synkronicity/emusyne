@@ -491,7 +491,8 @@ console_ui::nav_input console_ui::read_nav(bool keyboard, bool letters_type) {
         n.search = !typing && (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_F) || pressed(ImGuiKey_Slash));
         n.favorite = ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_D);
         n.sort = ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_J);
-        n.content = ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_U);
+        n.content = ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_U) || ImGui::IsKeyChordPressed(ImGuiMod_Shift | ImGuiKey_F10) ||
+                    ImGui::IsKeyPressed(ImGuiKey_Menu, false);
         key_used |= n.alt2 || n.search || n.favorite || n.sort || n.content;
     }
     bool pad_used = false;
@@ -1803,7 +1804,8 @@ void console_ui::render_x360_content(imgui_emusyne_app &app, ImDrawList *dl, flo
 
 // ── The Xbox 360's hard drive and the games on it ────────────────────────────────
 
-void console_ui::open_x360_drive(imgui_emusyne_app &app) {
+void console_ui::open_x360_drive(imgui_emusyne_app &app, screen back) {
+    drive_back = back;
     app.xbox360_drives.open(app, family ? games_folders(app, *family) : std::vector<std::string>());
     current = screen::x360_drive;
     drive_focus = 0;
@@ -1859,7 +1861,7 @@ void console_ui::render_x360_drive(imgui_emusyne_app &app, ImDrawList *dl, float
     } else drive_take_off = -1;
     if (nav.back) {
         if (page.view == page_t::view_t::drive) {
-            current = screen::settings;
+            current = drive_back;
             settings_focus = 0;
             list_scroll = 0;
             return;
@@ -4874,6 +4876,11 @@ void console_ui::render_library_search(imgui_emusyne_app &app, ImDrawList *dl, f
             library_in_keys = false;
             (over_star ? favorite : play) = true;
         }
+        if (over && nav.step_back && !system_row) {
+            library_focus = i;
+            library_in_keys = false;
+            open_game_menu(game_at(i).game, *game_at(i).family, is_favorite(i), mouse, mouse.y);
+        }
         const bool focused = i == library_focus && !library_in_keys;
         const core_family_description &f = system_row ? *system_at(i).family : *game_at(i).family;
         const ImVec4 c = family_color(f.id.value);
@@ -4906,11 +4913,19 @@ void console_ui::render_library_search(imgui_emusyne_app &app, ImDrawList *dl, f
     const bool focused_favorite = n > 0 && is_favorite(library_focus);
     if (library_in_keys && osk_shown)
         draw_footer(dl, s, {{"Y", "Space"}, {"X", "Delete"}, {"Menu", "To the results"}, {"B", "Systems"}, {"A", "Type"}});
-    else if (n > 0)
-        draw_footer(dl, s, {{"Menu", focused_favorite ? "Unfavorite" : "Favorite"}, {"X", "Delete"}, {"B", "Systems"},
-                            {"A", focused_system ? "Open" : "Play"}});
+    else if (n > 0) {
+        std::vector<std::pair<const char *, const char *>> hints;
+        if (!focused_system) hints.push_back({"L3", "Options"});
+        hints.insert(hints.end(), {{"Menu", focused_favorite ? "Unfavorite" : "Favorite"}, {"X", "Delete"}, {"B", "Systems"},
+                                   {"A", focused_system ? "Open" : "Play"}});
+        draw_footer(dl, s, hints);
+    }
     else draw_footer(dl, s, {{"X", "Delete"}, {"B", "Systems"}});
 
+    if (nav.content && n > 0 && !focused_system && !(library_in_keys && osk_shown)) {
+        const float top = y0 + static_cast<float>(library_focus) * row_h - library_scroll;
+        open_game_menu(game_at(library_focus).game, *game_at(library_focus).family, focused_favorite, {x0 + 48 * s, top + row_h}, top);
+    }
     if (favorite && n > 0) {
         if (focused_system) {
             toggle_favorite_system(app, *system_at(library_focus).family);
@@ -5070,12 +5085,11 @@ void console_ui::render_games(imgui_emusyne_app &app, ImDrawList *dl, float s, c
     // The list's own keys (not the search's or the strip's): its order, and the focused game a favorite or not.
     const bool list_keys = !search_typing && !in_strip;
     const int focused_game = rows[games_focus];
-    const bool has_content = focused_game >= 0 && f.id.value == "xbox360" && !list[focused_game].machine;
     if (search_typing) draw_footer(dl, s, {{"B", "Clear search"}, {"A", "Play"}});
     else if (in_strip) draw_footer(dl, s, {{"B", "Back"}, {"A", "To the games"}});
     else {
         std::vector<std::pair<const char *, const char *>> hints{{"R3", sort_hint(sort_of(app, false))}};
-        if (has_content) hints.push_back({"L3", "Updates and DLC"});
+        if (focused_game >= 0) hints.push_back({"L3", "Options"});
         if (focused_game >= 0) hints.push_back({"Menu", order.favorite[focused_game] ? "Unfavorite" : "Favorite"});
         hints.insert(hints.end(), {{"Y", "Add folder"}, {"X", "Rescan"}, {"View", "Search"}});
         if (!scope) hints.push_back({"B", "Systems"});
@@ -5189,6 +5203,11 @@ void console_ui::render_games(imgui_emusyne_app &app, ImDrawList *dl, float s, c
             in_strip = false;
             (over_star ? favorite : play) = true;
         }
+        if (over && nav.step_back && rows[i] >= 0) {
+            games_focus = i;
+            in_strip = false;
+            open_game_menu(list[rows[i]], f, order.favorite[rows[i]], mouse, mouse.y);
+        }
         const bool focused = i == games_focus && !in_strip;
         dl->AddRectFilled(a, b, focused ? COL_PANEL_FOCUS : COL_PANEL, 8 * s);
         if (focused) dl->AddRectFilled(a, {a.x + 5 * s, b.y}, scaled(accent, 1.0f), 8 * s, ImDrawFlags_RoundCornersLeft);
@@ -5222,9 +5241,9 @@ void console_ui::render_games(imgui_emusyne_app &app, ImDrawList *dl, float s, c
     dl->PopClipRect();
     focus_game = rows[games_focus];
     if (list_keys && nav.sort) step_sort(app, false);
-    if (list_keys && nav.content && has_content) {
-        open_x360_content(app, list[focused_game]);
-        return;
+    if (list_keys && nav.content && focused_game >= 0) {
+        const float top = y0 + static_cast<float>(games_focus) * row_h - list_scroll;
+        open_game_menu(list[focused_game], f, order.favorite[focused_game], {x0 + 48 * s, top + row_h}, top);
     }
     if (favorite && rows[games_focus] >= 0) {
         const game_entry &g = list[rows[games_focus]];
@@ -5281,7 +5300,9 @@ void console_ui::render(imgui_emusyne_app &app) {
     const bool asking_quit = quit_asked;  // asked on an earlier frame: the press that asked is not its answer
     const bool asking_computer = computer_asked, asking_full_gui = full_gui_asked, showing_report = report_shown;
     const nav_input quit_nav = nav;
-    if (asking_quit || asking_computer || asking_full_gui || showing_report) nav = {};
+    const bool in_game_menu = game_menu.open;
+    if (asking_quit || asking_computer || asking_full_gui || showing_report || in_game_menu) nav = {};
+    if (in_game_menu) keys_ours = false; // a letter typed is not the search's
     follow_bug_report(app);
     const view_rect screen = screen_rect(!active);
     const view_rect *vp = &screen;
@@ -5298,7 +5319,7 @@ void console_ui::render(imgui_emusyne_app &app) {
     home_focused = !active && ImGui::IsWindowFocused();
     mouse_here = (active || ImGui::IsWindowHovered()) && !app.show_bios_warning && !app.show_load_error &&
                  !app.app_notice_open() &&
-                 !app.start_question_open() && !quit_asked && !computer_asked && !full_gui_asked && !report_shown &&
+                 !app.start_question_open() && !quit_asked && !computer_asked && !full_gui_asked && !report_shown && !game_menu.open &&
                  !(current == screen::xbox_saves && (app.xbox_saves.confirm_wanted || saves_delete_asked));
     read_wheel();
     ImDrawList *dl = ImGui::GetWindowDrawList();
@@ -5456,9 +5477,93 @@ void console_ui::render(imgui_emusyne_app &app) {
     else if (asking_computer) render_computer_question(app, quit_nav);
     else if (asking_full_gui) render_full_gui_notice(app, quit_nav);
     else if (showing_report) render_bug_report_panel(app, quit_nav);
+    else if (game_menu.open) render_game_menu(app, quit_nav);
     ImGui::End();
     ImGui::PopStyleVar();
     ImGui::PopStyleColor();
+}
+
+void console_ui::open_game_menu(const game_entry &game, const core_family_description &f, bool favorite, ImVec2 at, float over) {
+    game_menu = {.open = true, .first = true, .game = game, .family = &f, .favorite = favorite, .at = at, .over = over, .focus = 0};
+}
+
+void console_ui::render_game_menu(imgui_emusyne_app &app, const nav_input &nav) {
+    game_menu_state &menu = game_menu;
+    const bool first = std::exchange(menu.first, false);
+    const bool x360 = menu.family->id.value == "xbox360";
+    std::vector<std::pair<game_action, const char *>> items{{game_action::play, "Play"},
+                                                            {game_action::favorite, menu.favorite ? "Not a favorite" : "Favorite"}};
+    if (x360 && !menu.game.machine) items.emplace_back(game_action::content, "Updates and DLC");
+    if (x360) items.emplace_back(game_action::drive, "Hard drive");
+    items.emplace_back(game_action::settings, "Settings");
+    const int count = static_cast<int>(items.size());
+    if (!first && nav.up) menu.focus = (menu.focus + count - 1) % count;
+    if (!first && nav.down) menu.focus = (menu.focus + 1) % count;
+    menu.focus = std::clamp(menu.focus, 0, count - 1);
+
+    const view_rect screen = screen_rect(!active);
+    const float s = std::max(0.5f, screen.Size.y / DESIGN_HEIGHT);
+    ImDrawList *dl = ImGui::GetForegroundDrawList();
+    dl->AddRectFilled(screen.Pos, {screen.Pos.x + screen.Size.x, screen.Pos.y + screen.Size.y}, rgba(0, 0, 0, 120));
+    const float row_h = 48 * s, title_h = 48 * s, hints_h = 50 * s, w = std::min(400 * s, screen.Size.x - 32 * s);
+    const float h = title_h + static_cast<float>(count) * row_h + hints_h, edge = 12 * s;
+    // At the mouse, or under the game: wholly on the screen, above the game where there is no room under it.
+    ImVec2 a{std::clamp(menu.at.x, screen.Pos.x + edge, screen.Pos.x + screen.Size.x - edge - w), menu.at.y};
+    if (a.y + h > screen.Pos.y + screen.Size.y - edge)
+        a.y = menu.over - h >= screen.Pos.y + edge ? menu.over - h : screen.Pos.y + screen.Size.y - edge - h;
+    const ImVec2 b{a.x + w, a.y + h};
+    const ImU32 accent = scaled(family_color(menu.family->id.value), 1.0f);
+    dl->AddRectFilled(a, b, rgba(18, 21, 27, 252), 10 * s);
+    dl->AddRect(a, b, rgba(58, 65, 82), 10 * s, 0, 1.0f);
+    text_fit(dl, 18 * s, {a.x + 20 * s, a.y + 16 * s}, COL_DIM, menu.game.label, w - 40 * s);
+
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+    const auto inside = [&](ImVec2 p, ImVec2 q) { return mouse.x >= p.x && mouse.x < q.x && mouse.y >= p.y && mouse.y < q.y; };
+    const bool click = !first && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+    int chosen = !first && nav.accept ? menu.focus : -1;
+    for (int i = 0; i < count; ++i) {
+        const ImVec2 ra{a.x + 8 * s, a.y + title_h + static_cast<float>(i) * row_h}, rb{b.x - 8 * s, ra.y + row_h - 4 * s};
+        const bool over = inside(ra, rb);
+        if (over && mouse_moved) menu.focus = i;
+        if (over && click) chosen = menu.focus = i;
+        const bool focused = i == menu.focus;
+        if (focused) {
+            dl->AddRectFilled(ra, rb, COL_PANEL_FOCUS, 7 * s);
+            dl->AddRectFilled(ra, {ra.x + 4 * s, rb.y}, accent, 7 * s, ImDrawFlags_RoundCornersLeft);
+        }
+        text(dl, 21 * s, {ra.x + 16 * s, ra.y + (rb.y - ra.y - 21 * s) * 0.5f}, focused ? COL_TEXT : rgba(200, 204, 214), items[static_cast<size_t>(i)].second);
+    }
+    const int hint = clickable_hints(dl, {a.x + 20 * s, b.y - 40 * s}, s, {{hint_key("A"), "Choose"}, {hint_key("B"), "Close"}}, !first);
+    if (hint == 0) chosen = menu.focus;
+    const bool away = !first && (ImGui::IsMouseClicked(ImGuiMouseButton_Left) || ImGui::IsMouseClicked(ImGuiMouseButton_Right)) && !inside(a, b);
+    if (chosen < 0) {
+        if (!first && (nav.back || hint == 1 || away)) menu.open = false;
+        return;
+    }
+    // (Copied: what it leads to may open another.)
+    const game_menu_state of = std::exchange(menu, {});
+    const game_action action = items[static_cast<size_t>(chosen)].first;
+    if (action == game_action::favorite) {
+        app.settings.set_favorite_game(of.game.path.c_str(), !of.favorite);
+        show_toast(of.game.label + (of.favorite ? ": not a favorite" : ": a favorite"));
+        return;
+    }
+    // The rest is done on the game's system, as from its own list.
+    if (current == screen::search_all) stop_text();
+    if (search_typing) stop_search();
+    family = of.family;
+    switch (action) {
+    case game_action::play: launch(app, of.game); break;
+    case game_action::content: open_x360_content(app, of.game); break;
+    case game_action::drive: open_x360_drive(app, screen::games); break;
+    case game_action::settings:
+        current = screen::settings;
+        settings_focus = 0;
+        list_scroll = 0;
+        bios_results_system = -1; // files may have gone into the BIOS folder since
+        break;
+    case game_action::favorite: break;
+    }
 }
 
 void console_ui::render_quit_question(imgui_emusyne_app &app, const nav_input &nav) {

@@ -64,7 +64,7 @@ bool imgui_emusyne_app::x360_updates_hold_launch() {
     x360_update_step = x360_update_steps::asking;
     show_app_notice(looking_title,
                     "Look for a title update for this game?\n\nUpdates fix problems in many Xbox 360 games. Emusyne asks XboxUnity.net "
-                    "for this one, by the game's ID, only if you say yes.\n\nUpdates and DLC in the games list looks for one at any time.",
+                    "for this one, by the game's ID, only if you say yes.\n\nUpdates and DLC in the game's menu looks for one at any time.",
                     {"Yes, look for one", "Never ask for any game", "No"}, [this](int chosen) {
                         if (chosen == 1) settings.set_setting_string(never_key, "0");
                         else {
@@ -92,7 +92,7 @@ void imgui_emusyne_app::look_for_x360_update() {
 // Looked for at the player's word, and no answer: said, as no later launch looks by itself.
 void imgui_emusyne_app::tell_x360_no_answer() {
     close_x360_update_wait();
-    show_app_notice(looking_title, "XboxUnity did not answer. The game starts without an update; Updates and DLC in the games list "
+    show_app_notice(looking_title, "XboxUnity did not answer. The game starts without an update; Updates and DLC in the game's menu "
                                    "looks again.");
     start_after_x360_updates();
 }
@@ -141,7 +141,7 @@ void imgui_emusyne_app::poll_x360_update() {
         std::snprintf(size, sizeof size, "%.1f MB", static_cast<double>(newest->kib) / 1024.0);
         show_app_notice("Title update",
                         "There is an update for this game: number " + std::to_string(newest->number) + ", " + size +
-                        ".\n\nDownload it and use it? Updates and DLC in the games list changes this later, or Game Content in the "
+                        ".\n\nDownload it and use it? Updates and DLC in the game's menu changes this later, or Game Content in the "
                         "full GUI.",
                         {"Download and use it", "Not now"}, [this, offer = *newest](int chosen) {
                             if (chosen != 0) {
