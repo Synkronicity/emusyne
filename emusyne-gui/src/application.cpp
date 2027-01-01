@@ -28,6 +28,8 @@ extern char **environ;
 #include "build.h"
 #include "emusyne_build_config.h"
 #include "legacy_text.h"
+#include "launch_extension.h"
+#include "helpers/fatx/xbox360_content.h"
 #include "application.h"
 #include "exit_signals.h"
 #include "el1_host.h"
@@ -6126,6 +6128,9 @@ struct dialog_filter_list {
     void finish(bool include_zip) {
         if (include_zip) add("*.zip");
         pointers.clear();
+        // An Xbox 360 title's package has no extension of its own (launch_extension): every file is shown.
+        for (const std::string &pattern : patterns)
+            if (pattern == std::string("*") + xbox360_content::TITLE_EXTENSION) return;
         pointers.reserve(patterns.size());
         for (const std::string &pattern : patterns) pointers.push_back(pattern.c_str());
     }
@@ -16585,7 +16590,7 @@ void imgui_emusyne_app::load_machine_bundle(const char *path, const char *media)
     std::string media_path = media ? media : "";
     if (!media_path.empty()) {
         const resource_reference_description *slot = catalog.find_launch_resource_for_file_extension(
-            *manifest.construction.mode, std::filesystem::path(media_path).extension().string());
+            *manifest.construction.mode, launch_extension(media_path));
         if (slot && std::string_view(slot->id.value) != manifest.anchor_slot_id) {
             auto &bindings = manifest.topology.resource_bindings;
             const auto found = std::find_if(bindings.begin(), bindings.end(),

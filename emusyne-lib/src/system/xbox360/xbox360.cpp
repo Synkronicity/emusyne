@@ -333,6 +333,7 @@ void core::reset() {
         xenos_gpu.reset();
     }
     apply_refresh();
+    start_title_now = start_title_step::waiting;
     gpu_io.store(0, std::memory_order_relaxed);
     smc.reset();
     sfcx.reset(nand.size());
@@ -1149,8 +1150,10 @@ void core::apply_console_options() {
     char language[3]{};
     const bool language_known = query_host_language(language);
     console_options.profile = console_options.sign_in == 1 ? drive_profile() : 0;
+    console_settings written = console_options;
+    if (!start_title_path.empty() && written.start_up == 1) written.start_up = 2; // the title starts from the dashboard (start_title_call)
     char why[200];
-    if (!apply_console_settings(nand_physical, nand, console_options, zone_known ? &zone : nullptr,
+    if (!apply_console_settings(nand_physical, nand, written, zone_known ? &zone : nullptr,
                                 language_known ? language : nullptr, why, sizeof why) &&
         why[0])
         std::fprintf(stderr, "[xbox360] settings not written: %s\n", why);

@@ -5,7 +5,9 @@
 #include "helpers/test_env.h"
 #include "audio_cd_folder.h"
 #include "disc_image.h"
+#include "launch_extension.h"
 #include "qcow2_host.h"
+#include "xbox360_game_content.h"
 
 #include <condition_variable>
 #include <cstring>
@@ -487,6 +489,7 @@ bool build_rom_mfs(multi_file_set *mfs, const std::string &path, chd_async_owner
     }
     // An Xbox game disc shares .iso with every other disc: its XDVDFS descriptor tells them apart.
     u64 partition{}, partition_bytes{};
+    if (xbox360_game_content::add_title_package(*mfs, path)) return true;
     if (ends_with_ci(path, ".xiso") || compressed_disc_name(path.c_str()) ||
         (ends_with_ci(path, ".iso") && xiso_game_partition(path.c_str(), partition, partition_bytes)))
         return mfs_add_xiso_path(mfs, path.c_str());
@@ -591,7 +594,7 @@ bool resolve_headless_construction(run_config &cfg)
 const resource_reference_description *launch_resource_for_path(const run_config &cfg, std::string_view path) {
     if (!cfg.construction_request.mode) return nullptr;
     const hardware_catalog &catalog = get_hardware_catalog();
-    const std::string extension = std::filesystem::path(path).extension().string();
+    const std::string extension = launch_extension(path);
     const resource_reference_description *match =
         catalog.find_launch_resource_for_file_extension(*cfg.construction_request.mode, extension);
     if (!match && cfg.construction_request.mode->launch_resources.size() == 1)
@@ -699,7 +702,7 @@ bool bind_headless_resource(machine_instance &machine, const run_config &cfg, st
         std::error_code path_error;
         // A hard disk xemu keeps raw (.bin, .img) is taken whatever its extension.
         if (std::filesystem::is_regular_file(file_path, path_error) && !path_error &&
-            (get_hardware_catalog().resource_accepts_file_extension(*target.resource, file_path.extension().string()) ||
+            (get_hardware_catalog().resource_accepts_file_extension(*target.resource, launch_extension(file_path)) ||
              (target.resource->frontend_disk && qcow2_host::is_raw_xbox_disk(path)))) {
             std::filesystem::path parent = file_path.parent_path();
             if (parent.empty()) parent = ".";

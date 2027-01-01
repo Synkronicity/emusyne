@@ -78,6 +78,8 @@ std::string title_label(const xbox360_content::content_info &c) {
 }
 
 std::string content_label(const xbox360_content::content_info &c) {
+    if (c.title())
+        return c.display_name + (c.content_type == xbox360_content::CT_demo ? ", a demo" : ", an arcade game") + ": " + c.licenses.text();
     if (c.title_update()) return "Version " + version_text(c.target_version);
     return c.display_name.empty() ? c.file_name : c.display_name;
 }
@@ -428,7 +430,7 @@ std::vector<xbox360_title_updates_page::game_row> xbox360_title_updates_page::ga
         return rows.emplace_back(std::move(row));
     };
     if (!disc_known) {
-        add(game_row::note, "This game's disc could not be read: " + (disc_error.empty() ? std::string("no disc") : disc_error) + ".");
+        add(game_row::note, "This game's file could not be read: " + (disc_error.empty() ? std::string("no disc") : disc_error) + ".");
         return rows;
     }
     const u32 title = disc_title.title_id;
@@ -484,6 +486,7 @@ std::vector<xbox360_title_updates_page::game_row> xbox360_title_updates_page::ga
     }
     if (!any) add(game_row::note, "None added for this game yet.");
     add(game_row::add, "Add a title update or DLC file…");
+    if (gc::title_package packaged; gc::read_title_package(disc, packaged)) return rows; // (no disc to scan)
     // The disc's shaders (xbox360_disc_scan_ask.cpp): the first launch's question, answered here again.
     add(game_row::heading, "SHADERS");
     const bool scans = app.x360_disc_scan_answer(title) == imgui_emusyne_app::x360_disc_scan_answers::yes;
@@ -542,9 +545,17 @@ void imgui_emusyne_app::sync_xbox360_game_content() {
     if (!drive.empty() && !gc::sync_for_disc(open, disc, page.library_root(*this), done, error)) {
         // The game plays with what the drive holds.
         std::fprintf(stderr, "[game content] the drive was not brought in line with the game's folder: %s\n", error.c_str());
+        if (gc::title_package title; gc::read_title_package(disc, title))
+            show_app_notice("This game could not be put on the hard drive",
+                            title.name + " is started from the Xbox 360's hard drive, and it could not be copied there: " + error +
+                            ".\n\nThe console starts its dashboard.");
         page.say("When the game started, its drive was not brought in line with its folder: " + error + ".", true);
         return;
     }
+    if (gc::title_package title; gc::read_title_package(disc, title) && title.console_signed)
+        show_app_notice("This game does not start",
+                        "The file of " + title.name + " is signed by a console, not by Microsoft, and the Xbox 360 starts no such game. "
+                        "The console starts its dashboard.");
     for (const std::string &line : done) std::fprintf(stderr, "[game content] %s\n", line.c_str());
     if (!done.empty()) page.say("As the game started: " + joined(done) + ".", false);
 }
@@ -582,7 +593,7 @@ void imgui_emusyne_app::render_xbox360_title_updates_window() {
                     hex8(page.disc_title.media_id).c_str(), version_text(page.disc_title.version).c_str());
     else if (!page.disc_error.empty())
         ImGui::TextColored(warning, "The disc's title could not be read: %s.", page.disc_error.c_str());
-    if (page.disc_known) {
+    if (gc::title_package packaged; page.disc_known && !gc::read_title_package(page.disc, packaged)) {
         // (The first launch's question, answered here again: xbox360_disc_scan_ask.cpp.)
         bool scans = x360_disc_scan_answer(page.disc_title.title_id) == x360_disc_scan_answers::yes;
         if (ImGui::Checkbox("Scan this disc for shaders when the game next starts", &scans)) set_x360_disc_scan_answer(page.disc_title.title_id, scans);
@@ -684,7 +695,8 @@ void imgui_emusyne_app::render_xbox360_title_updates_window() {
             for (const gc::library_item &item : page.library) held |= item.info.content_id == c.info.content_id;
             if (held) continue;
             ImGui::PushID(c.path.c_str());
-            ImGui::TextColored(dim, "On the drive, not in the library: %s (%s)", content_label(c.info).c_str(), c.info.file_name.c_str());
+            ImGui::TextColored(dim, "%s: %s (%s)", c.info.title() ? "On the drive" : "On the drive, not in the library",
+                               content_label(c.info).c_str(), c.info.file_name.c_str());
             ImGui::SameLine();
             if (ImGui::SmallButton("Take off the drive")) off_drive = c;
             ImGui::PopID();

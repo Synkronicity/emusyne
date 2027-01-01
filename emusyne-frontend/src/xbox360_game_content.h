@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "helpers/buf.h"
 #include "helpers/disc_reader.h"
 #include "helpers/fatx/fatx.h"
 #include "helpers/fatx/xbox360_content.h"
@@ -55,7 +56,21 @@ struct opened_drive {
 // Its writes on the disk.
 [[nodiscard]] bool close_drive(opened_drive &drive, std::string &error);
 
-// A disc image's title (.iso, an XISO or a full Redump image; .cci, .cso and .zso as the drive reads them).
+// A title of its own in a package file (an Xbox Live Arcade title, a demo), from the package's header. Told by the file's
+// size first (a package is whole 4 KiB blocks), then its first bytes, so that a scan of a large folder opens few files.
+struct title_package {
+    u32 title_id{};
+    u32 content_type{};
+    std::string name; // the display name
+    bool console_signed{}; // a CON package, which the system does not start
+    xbox360_content::license_summary licenses;
+};
+[[nodiscard]] bool read_title_package(const std::string &path, title_package &out);
+// Such a file as the disc slot's media: by reference, its header is all the machine reads of it. False when it is not one.
+[[nodiscard]] bool add_title_package(multi_file_set &files, const std::string &path);
+
+// A disc image's title (.iso, an XISO or a full Redump image; .cci, .cso and .zso as the drive reads them), or that of a
+// title in a package (its default.xex).
 [[nodiscard]] bool disc_title(const std::string &path, xbox360_content::execution &out, std::string &error);
 
 // A package file read, checked (its hashes) and described.
@@ -96,7 +111,8 @@ struct wanted {
 [[nodiscard]] bool sync_title(fatx::volume &data, const std::string &root, const std::vector<library_item> &items,
                               u32 title_id, const fatx::times &stamps, std::vector<std::string> &done, std::string &error);
 // Before a 360 starts: the disc's title brought in line on the drive image. Nothing to do (no drive, no disc,
-// nothing of the title in the library) is not a failure.
+// nothing of the title in the library) is not a failure. A title in a package goes on the drive itself, where the system
+// starts it from (once: it stays there).
 [[nodiscard]] bool sync_for_disc(const std::string &drive_path, const std::string &disc_path, const std::string &root,
                                  std::vector<std::string> &done, std::string &error, u64 drive_offset = 0,
                                  u64 drive_length = 0);

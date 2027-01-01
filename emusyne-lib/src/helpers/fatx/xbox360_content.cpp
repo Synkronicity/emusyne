@@ -77,6 +77,18 @@ bool optional_header(std::span<const u8> h, u32 key, u32 &value, std::string &er
 
 } // namespace
 
+const char *license_summary::text() const {
+    if (anyone_full) return "the full game for anyone";
+    if (anyone_opens) return someone_full ? "the full game for the console or profile it was bought on, a trial for anyone else" : "a trial";
+    return someone_full ? "only for the console or profile it was bought on" : "for nobody the system knows of";
+}
+
+const char *license_summary::short_text() const {
+    if (anyone_full) return "full game";
+    if (anyone_opens) return someone_full ? "trial, full where bought" : "trial";
+    return someone_full ? "only where bought" : "no license";
+}
+
 std::string version_text(u32 v) {
     char text[32];
     std::snprintf(text, sizeof text, "%u.%u.%u.%u", v >> 28, v >> 24 & 15, v >> 8 & 0xFFFF, v & 0xFF);
@@ -152,6 +164,14 @@ bool read_package_header(std::span<const u8> head, package_header &out, std::str
     out.title_id = be32(&head[0x360]);
     out.display_name = utf16be(&head[0x411], 0x80);
     out.title_name = utf16be(&head[0x1691], 0x80);
+    for (u32 i = 0; i < 16; ++i) {
+        const u8 *const entry = &head[0x22C + 0x10 * i];
+        const u64 id = u64(be32(entry)) << 32 | be32(entry + 4);
+        if (!id) break;
+        const bool full = be32(entry + 8) & 1;
+        if (id == ~0ull) out.licenses.anyone_opens = true, out.licenses.anyone_full |= full;
+        else out.licenses.someone_full |= full;
+    }
     if (out.header_size < 0x971A || out.header_size > 0x100000) return fail(error, "its header size is not an STFS header's");
     if (head[0x3A9] != 0) return fail(error, "an SVOD package (games on demand), not STFS");
     return true;
@@ -325,10 +345,13 @@ bool describe_content(const package &p, u64 size, std::string_view file_name, co
     out.content_id = p.header.content_id;
     out.size = size;
     out.file_name = std::string(file_name);
+    out.licenses = p.header.licenses;
     if (out.downloadable()) return true;
+    if (out.title()) return p.find("default.xex") ? true : fail(error, "the title has no default.xex");
     if (!out.title_update())
         return fail(error, "content type " + hex8(p.header.content_type) +
-                               ", neither a title update (000B0000) nor downloadable content (00000002)");
+                               ", not a title update (000B0000), downloadable content (00000002), an arcade title (000D0000) "
+                               "or a demo (00080000)");
     // A multi-disc game's update holds a patch a disc, in folders disc001, disc002, ... (Dead Space 2's and
     // Mass Effect 2's: disc001/default.xexp and disc002/default.xexp, the system taking the running
     // disc's); the versions are read from the first.
@@ -346,6 +369,15 @@ bool describe_content(const package &p, u64 size, std::string_view file_name, co
 
 std::string content_folder(u32 title_id, u32 content_type) {
     return "Content/0000000000000000/" + hex8(title_id) + "/" + hex8(content_type);
+}
+
+std::string drive_name(const sha1::digest &content_id, u32 title_id, std::string_view file_name) {
+    if (fatx::valid_name(file_name)) return std::string(file_name);
+    std::string name;
+    char byte[3];
+    for (const u8 b : content_id) std::snprintf(byte, sizeof byte, "%02X", b), name += byte;
+    std::snprintf(byte, sizeof byte, "%02X", title_id >> 24);
+    return name + byte;
 }
 
 bool is_cached_update_name(std::string_view name) { return name.size() > 3 && name.substr(0, 3) == "TU_"; }
@@ -422,8 +454,10 @@ bool list_content(fatx::volume &data, std::vector<installed_content> &out, std::
         for (const fatx::entry &title : titles) {
             if (!title.directory()) continue;
             const std::string base = "Content/" + owner.name + "/" + title.name + "/";
-            // Title updates are the device's (owner 0000000000000000); downloadable content may be a profile's.
-            if (owner.name == "0000000000000000") take_folder(data, base + hex8(CT_title_update), false, out, skipped, error, ok);
+            // Title updates and titles are the device's (owner 0000000000000000); downloadable content may be a profile's.
+            if (owner.name == "0000000000000000")
+                for (const u32 type : {CT_title_update, CT_arcade, CT_demo})
+                    take_folder(data, base + hex8(type), false, out, skipped, error, ok);
             take_folder(data, base + hex8(CT_marketplace), false, out, skipped, error, ok);
             if (!ok) return false;
         }
@@ -440,7 +474,6 @@ bool remove_content(fatx::volume &data, const std::string &path, std::string &er
 bool install_content(fatx::volume &data, std::span<const u8> bytes, std::string_view file_name, const fatx::times &stamps,
                      installed_content &out, std::string &error) {
     if (data.kind() != fatx::family::xbox360) return fail(error, "not a 360 volume");
-    if (!fatx::valid_name(file_name)) return fail(error, "\"" + std::string(file_name) + "\" is not a name FATX takes");
     package p;
     if (!p.open([bytes](u64 offset, std::span<u8> o) {
             if (offset > bytes.size() || o.size() > bytes.size() - offset) return false;
@@ -449,6 +482,9 @@ bool install_content(fatx::volume &data, std::span<const u8> bytes, std::string_
         }, bytes.size(), error) ||
         !p.verify(error) || !describe_content(p, bytes.size(), file_name, out.info, error))
         return false;
+    // (A title may come under any name: its file is the player's. An update's and a download's are the system's.)
+    if (out.info.title()) file_name = out.info.file_name = drive_name(out.info.content_id, out.info.title_id, file_name);
+    if (!fatx::valid_name(file_name)) return fail(error, "\"" + std::string(file_name) + "\" is not a name FATX takes");
     const bool cached = out.info.title_update() && is_cached_update_name(file_name);
     const std::string folder = cached ? "Cache" : content_folder(out.info.title_id, out.info.content_type);
     out.path = folder + "/" + std::string(file_name);

@@ -264,6 +264,31 @@ std::vector<guest_patch> make() {
                     {{0x816adb38, 0x38600000}},
                     true, true});
 
+    // A title on the hard drive started at power-on (the owner's decision, 2027-01-01). The system starts a
+    // disc's title by itself, or the dashboard; for a title in a package (an arcade title, a demo) it has no setting. The
+    // dashboard starts one the player picks with XAM's own call, which opens the package (its signature and its licenses
+    // looked at as ever), and has the loader end the running title and start the default.xex in it. Here the same call is made
+    // for the player, once a power-on, from the dashboard's own first thread, as it asks XAM what it was started for (and, with a
+    // profile to sign in, once XAM says it is in: XamUserGetSigninState and RtlSleep called in turn until then). Only
+    // applied where the machine was given such a title (core::start_title_path); nothing else of the system's is changed.
+    {
+        auto expect = run(XAM_GET_LAUNCH_DATA, std::array<u32, 4>{HOST_CALL_DISPLACED, 0x9181fff8, 0x9421ffa0, 0x3d6081aa});
+        for (const auto &e : run(XAM_LAUNCH_IMAGE_FROM_FILE, std::array<u32, 8>{0x7c872378, 0x7c641b78, 0x39200000, 0x39000000,
+                                                                               0x38c00000, 0x38a00000, 0x386000fe, 0x4bfffdac}))
+            expect.push_back(e);
+        for (const auto &e : run(XAM_USER_GET_SIGNIN_STATE, std::array<u32, 6>{HOST_CALL_DISPLACED, 0x480502b1, 0x9421ff80, 0x3d6081aa,
+                                                                              0x7c7f1b78, 0x3bcb28e0}))
+            expect.push_back(e);
+        for (const auto &e : run(XAM_RTL_SLEEP, std::array<u32, 6>{HOST_CALL_DISPLACED, 0x9181fff8, 0xfbc1ffe8, 0xfbe1fff0, 0x9421ff90,
+                                                                  0x7c9f2378}))
+            expect.push_back(e);
+        list.push_back({"start of a title on the hard drive (17559)", "xbox360 XAM",
+                        "XAM's XamLoaderGetLaunchData (17559: 0x816A0430), which the dashboard calls as it starts: at the first call since "
+                        "power-on XAM is asked to start the title's package (XamContentLaunchImageFromFileInternal, 0x816F0108), as where "
+                        "the player picks it, once the profile is signed in; XAM's own code then runs",
+                        expect, {{XAM_GET_LAUNCH_DATA, native_call_word(native_call::start_title)}}, true, true});
+    }
+
     // A yield repeated in a loop sleeps the host thread a little first (native_call::delay_yield; the
     // owner, 2026-12-12: look for idle loops to eliminate, the host is a fanless MacBook Air). The 17559
     // kernel's KeDelayExecutionThread at 0x80072B58; applied in real time with XBOX360_YIELD_US set (by default on macOS

@@ -33,6 +33,8 @@ std::string hex_digest(const sha1::digest &d) {
 
 void print_content(const xbox360_content::content_info &c, const std::string &where) {
     const std::string what = c.title_update() ? version_text(c.source_version) + " -> " + version_text(c.target_version)
+                             : c.title()      ? std::string(c.content_type == xbox360_content::CT_demo ? "demo" : "arcade title") + " \"" +
+                                                    c.display_name + "\" (" + c.licenses.text() + ")"
                                               : "download \"" + c.display_name + "\"";
     std::printf("%s  %s  %10llu bytes  %s  \"%s\"  %s\n", hex8(c.title_id).c_str(), what.c_str(),
                 static_cast<unsigned long long>(c.size), hex_digest(c.content_id).c_str(), c.title_name.c_str(), where.c_str());

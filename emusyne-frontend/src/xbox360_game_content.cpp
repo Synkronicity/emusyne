@@ -326,7 +326,43 @@ bool close_drive(opened_drive &drive, std::string &error) {
     return true;
 }
 
+bool read_title_package(const std::string &path, title_package &out) {
+    std::error_code ec;
+    const u64 size = fs::file_size(path, ec);
+    if (ec || size % 0x1000 || size < 0xC000) return false;
+    host_file f;
+    std::vector<u8> head(xbox360_content::PACKAGE_HEADER_BYTES);
+    xbox360_content::package_header header;
+    std::string why;
+    if (!f.open(path) || !f.reader()(0, {head.data(), 4}) ||
+        (std::memcmp(head.data(), "LIVE", 4) && std::memcmp(head.data(), "PIRS", 4) && std::memcmp(head.data(), "CON ", 4)) ||
+        !f.reader()(0, head) || !xbox360_content::read_package_header(head, header, why) ||
+        !xbox360_content::is_title_type(header.content_type))
+        return false;
+    out = {header.title_id, header.content_type, header.display_name.empty() ? header.title_name : header.display_name,
+           header.magic == "CON ", header.licenses};
+    return true;
+}
+
+bool add_title_package(multi_file_set &files, const std::string &path) {
+    if (title_package title; !read_title_package(path, title)) return false;
+    const fs::path file(path);
+    const std::string folder = file.parent_path().empty() ? std::string(".") : file.parent_path().string();
+    files.clear();
+    files.add_reference(file.filename().string().c_str(), folder.c_str());
+    return files.files.size() == 1 && files.files.front().reference_only;
+}
+
 bool disc_title(const std::string &path, xbox360_content::execution &out, std::string &error) {
+    if (title_package title; read_title_package(path, title)) {
+        host_file f;
+        xbox360_content::package p;
+        if (!f.open(path) || !p.open(f.reader(), f.bytes, error)) return false;
+        const xbox360_content::package_file *const xex = p.find("default.xex");
+        if (!xex) return fail(error, "the package has no default.xex");
+        std::vector<u8> head;
+        return p.read_file(*xex, head, error, 0x10000) && xbox360_content::read_execution(head, out, error);
+    }
     const std::unique_ptr<disc_image> image = open_disc_image(path.c_str(), error);
     if (!image) return false;
     for (const u64 sectors : {u64(0), u64(16640), u64(129824)}) {
@@ -356,6 +392,8 @@ bool read_package(const std::string &path, std::vector<u8> &bytes, xbox360_conte
            xbox360_content::describe_content(p, bytes.size(), fs::path(path).filename().string(), out, error);
 }
 
+static constexpr char title_not_content[] = "a game, not a game's update or DLC: it belongs in a games folder";
+
 bool list_library(const std::string &root, std::vector<library_item> &out, std::vector<std::string> &skipped) {
     out.clear();
     skipped.clear();
@@ -380,6 +418,10 @@ bool list_library(const std::string &root, std::vector<library_item> &out, std::
         std::string why;
         if (!p.open(f.reader(), f.bytes, why) || !xbox360_content::describe_content(p, f.bytes, name, item.info, why)) {
             skipped.push_back(it->path().string() + ": " + why);
+            continue;
+        }
+        if (item.info.title()) {
+            skipped.push_back(it->path().string() + ": " + title_not_content);
             continue;
         }
         item.path = it->path().string();
@@ -412,6 +454,7 @@ bool add_to_library(const std::string &root, const std::vector<u8> &bytes, const
     if (!p.open(memory_reader(bytes), bytes.size(), error) || !p.verify(error) ||
         !xbox360_content::describe_content(p, bytes.size(), file_name, out.info, error))
         return false;
+    if (out.info.title()) return fail(error, title_not_content);
     std::vector<library_item> items;
     std::vector<std::string> skipped;
     static_cast<void>(list_library(root, items, skipped));
@@ -520,6 +563,46 @@ bool sync_title(fatx::volume &data, const std::string &root, const std::vector<l
     return true;
 }
 
+// A title's package on the drive, under the name it is started by (xbox360_content::drive_name), once: one there with the same
+// content ID is kept, and another copy of it under another name taken off.
+static bool put_title(fatx::volume &data, const std::string &path, const fatx::times &stamps, std::vector<std::string> &done,
+                      std::string &error) {
+    host_file f;
+    xbox360_content::package p;
+    xbox360_content::content_info wanted;
+    const std::string file = fs::path(path).filename().string();
+    if (!f.open(path) || !p.open(f.reader(), f.bytes, error) || !xbox360_content::describe_content(p, f.bytes, file, wanted, error)) {
+        if (error.empty()) error = "it could not be read";
+        error = path + ": " + error;
+        return false;
+    }
+    const std::string place = xbox360_content::content_folder(wanted.title_id, wanted.content_type) + "/" +
+                              xbox360_content::drive_name(wanted.content_id, wanted.title_id, file);
+    std::vector<xbox360_content::installed_content> there;
+    std::vector<std::string> skipped;
+    if (!xbox360_content::list_content(data, there, skipped, error)) return false;
+    bool held = false;
+    for (const xbox360_content::installed_content &c : there) {
+        if (c.info.content_id != wanted.content_id || c.info.content_type != wanted.content_type) continue;
+        if (fatx::same_name(c.path, place) && c.info.size == wanted.size) {
+            held = true;
+            continue;
+        }
+        if (!xbox360_content::remove_content(data, c.path, error)) return false;
+        done.push_back("off the drive: " + c.path);
+    }
+    if (held) return true;
+    std::vector<u8> bytes;
+    xbox360_content::content_info checked;
+    xbox360_content::installed_content placed;
+    if (!read_package(path, bytes, checked, error) || !xbox360_content::install_content(data, bytes, file, stamps, placed, error)) {
+        error = path + ": " + error;
+        return false;
+    }
+    done.push_back("on the drive: " + placed.path);
+    return true;
+}
+
 bool sync_for_disc(const std::string &drive_path, const std::string &disc_path, const std::string &root,
                    std::vector<std::string> &done, std::string &error, u64 drive_offset, u64 drive_length) {
     done.clear();
@@ -531,17 +614,21 @@ bool sync_for_disc(const std::string &drive_path, const std::string &disc_path, 
 bool sync_for_disc(const drive_opener &open, const std::string &disc_path, const std::string &root,
                    std::vector<std::string> &done, std::string &error) {
     done.clear();
-    if (disc_path.empty() || root.empty()) return true;
+    if (disc_path.empty()) return true;
+    title_package own;
+    const bool packaged = read_title_package(disc_path, own);
+    if (!packaged && root.empty()) return true;
     xbox360_content::execution title;
     std::string why;
-    if (!disc_title(disc_path, title, why)) return true; // not a 360 game disc: nothing of a game to bring
+    if (!disc_title(disc_path, title, why)) return packaged ? fail(error, why) : true; // not a 360 game disc: nothing of a game to bring
     std::vector<library_item> items;
     std::vector<std::string> skipped;
-    if (!list_library(root, items, skipped)) return true;
-    if (std::none_of(items.begin(), items.end(), [&](const library_item &i) { return i.info.title_id == title.title_id; }))
+    if (!root.empty() && !list_library(root, items, skipped)) return true;
+    if (!packaged && std::none_of(items.begin(), items.end(), [&](const library_item &i) { return i.info.title_id == title.title_id; }))
         return true;
     std::unique_ptr<opened_drive> drive = open(error);
     if (!drive) return false;
+    if (packaged && !put_title(drive->data, disc_path, now_stamps(), done, error)) return false;
     return sync_title(drive->data, root, items, title.title_id, now_stamps(), done, error) && close_drive(*drive, error);
 }
 

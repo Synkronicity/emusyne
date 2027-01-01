@@ -1245,6 +1245,14 @@ struct core final : jsm_system {
     void disc_data_came();
     bool insert_disc(read_file_buf &file);
     void eject_disc();
+    // A title in a package (an arcade title, a demo) in the disc's place (xbox360_start_title.cpp): no disc in the drive, and
+    // the package, which the frontend has put on the hard drive, started once the dashboard has come up. Its path as the
+    // system names it, "" for none; how far its start is since power-on, and the dashboard's registers over it.
+    bool insert_title(read_file_buf &file);
+    std::string start_title_path;
+    enum class start_title_step : u8 { waiting, asking_sign_in, sleeping, starting, done } start_title_now{};
+    u64 start_title_sp{}, start_title_lr{}, start_title_args[2]{}, start_title_since{};
+    bool start_title_call(PPC::core &c, u64 &cycles);
     // The hard disk's image, mapped (xbox360_hdd.cpp), and what the drive is to report.
     simplebuf8 hdd_mapping{};
     bool attach_hard_disk(read_file_buf &file);

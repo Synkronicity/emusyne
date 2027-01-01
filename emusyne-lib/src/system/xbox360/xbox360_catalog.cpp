@@ -56,8 +56,9 @@ CT_BLANK_MEDIA_PROFILES(hard_disk_blank_media,
     CT_SPARSE_BLANK_MEDIA("120g", "120 GB hard drive", ".qcow2", 234441648ull * 512, 512),
     CT_SPARSE_BLANK_MEDIA("60g", "60 GB hard drive", ".qcow2", 117210240ull * 512, 512),
     CT_SPARSE_BLANK_MEDIA("20g", "20 GB hard drive", ".qcow2", 39070080ull * 512, 512));
-// A game disc: a full image (a Redump dump) or its game partition alone (an XISO).
-CT_EXTENSIONS(dvd_extensions, ".iso", ".xiso");
+// A game disc: a full image (a Redump dump) or its game partition alone (an XISO). In its place, a title in a package
+// (xbox360_content::TITLE_EXTENSION, xbox360_start_title.cpp): an arcade title, a demo.
+CT_EXTENSIONS(dvd_extensions, ".iso", ".xiso", ".xbla");
 CT_RESOURCES(resources, CT_FIRMWARE_RESOURCE("firmware", "Xbox 360 firmware"),
     CT_MEDIA_RESOURCE("optical_disc", "DVD image", dvd_extensions),
     CT_FRONTEND_DISK_RESOURCE("hard_disk", "Xbox 360 hard drive", CAP_power_on,
