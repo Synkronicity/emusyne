@@ -420,7 +420,7 @@ void invalidate_linear_memory(uint32_t) {}
 bool available() { return kvm::available(); }
 bool shutdown() { return kvm::shutdown(); }
 void mark_process_layout() {}
-bool restartable() { return !kvm::initialized(); }
+bool restartable() { return !kvm::initialized() && !kvm::abandoned_reason(); } // (as WHP's)
 int enter(int (*fn)(void *), void *arg) {
     // The counter's offset for host threads measured from inside, before the payload reads the counter; as on WHP.
     struct payload {
@@ -438,9 +438,7 @@ int enter(int (*fn)(void *), void *arg) {
 }
 void note_progress() { kvm::note_progress(); }
 const char *abandoned_reason() { return kvm::abandoned_reason(); }
-void abandon_guest(const char *reason) {
-    std::fprintf(stderr, "[el1] the guest left as it runs (%s): not supported by this runtime, its vCPUs run on\n", reason);
-}
+void abandon_guest(const char *reason) { kvm::abandon(reason, 1000); }
 
 namespace {
 // The host interface's table, over KVM's own API.

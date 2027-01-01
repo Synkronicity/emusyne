@@ -225,8 +225,7 @@ void note_progress();
 // process at once with the status, flushing stdout if no one holds it.
 const char *abandoned_reason();
 // Leave the guest mid-run from outside the VM, saying why (a machine whose frame cannot end, closed):
-// on macOS and Windows every vCPU leaves the VM at once and each run ends with -1, as after a fault EL1
-// cannot follow; on KVM only said (its runtime does not force its vCPUs out yet).
+// every vCPU leaves the VM at once and each run ends with -1, as after a fault EL1 cannot follow.
 void abandon_guest(const char *reason);
 [[noreturn]] void leave(int status);
 // Memory that left the process (unmapped, or mapped over) leaves the VM: what EL1 owned of it is no

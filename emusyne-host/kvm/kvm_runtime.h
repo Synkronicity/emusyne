@@ -93,6 +93,9 @@ bool set_shared_pages_out(bool out);
 int enter(int (*fn)(void *), void *arg);
 // A guest left mid-run (enter failed inside its run): why; null while none was. el1::abandoned_reason.
 const char *abandoned_reason();
+// The guest left mid-run from outside the VM: every VP's run ended, its thread asked until it is out, `patience_ms` at most. How many
+// are still inside then (a thread in a host call that does not end). No machine runs in this process after it.
+unsigned abandon(const char *reason, unsigned patience_ms);
 bool shutdown();
 uint64_t generation();
 bool initialized();

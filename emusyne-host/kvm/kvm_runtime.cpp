@@ -214,6 +214,7 @@ struct vp_slot {
     std::atomic<uint64_t> deadline{};
     std::atomic<bool> report{}; // KVM_VP_WATCH's: where it stands, said at its next stop
     std::atomic<bool> sample{}; // KVM_VP_PROFILE's
+    std::atomic<bool> inside{}; // its thread is between the start of a run and its end
 };
 std::array<vp_slot, max_vps> vp_slots{};
 std::atomic<unsigned> vps_bound{1}; // VP 0 the first thread to enter unprepared; prepared ones from 1
@@ -1448,22 +1449,6 @@ bool initialize() {
 
 static bool install_kick();
 namespace {
-std::atomic<bool> guest_abandoned{};
-char abandon_reason[384];
-void note_abandoned(const char *reason) {
-    static std::once_flag once;
-    std::call_once(once, [&] {
-        std::snprintf(abandon_reason, sizeof abandon_reason, "%s", reason);
-        guest_abandoned.store(true, std::memory_order_release);
-    });
-}
-}
-
-const char *abandoned_reason() {
-    return guest_abandoned.load(std::memory_order_acquire) ? abandon_reason : nullptr;
-}
-
-namespace {
 // The calling thread's slot: its VP's, or for a host thread outside the VM one of its own (vp_sleep's).
 vp_slot &own_slot() {
     if (tl_vp != ~0u) return vp_slots[tl_vp];
@@ -1475,6 +1460,30 @@ vp_slot &own_slot() {
 // returns (a signal that comes outside it is held for it).
 void stop_vp(unsigned vp) {
     syscall(SYS_tgkill, process_id, vp_slots[vp].tid, SIGRTMIN + kick_signal_offset);
+}
+
+std::atomic<bool> guest_abandoned{};
+char abandon_reason[384];
+std::atomic<unsigned> runs_inside{}; // threads between the start of a run and its end
+// Every VP's thread in a run asked to end it: the kick signal, which ends its KVM_RUN (a halted one's too) or waits for its next,
+// and a wake where it sleeps outside the VM. Each looks at guest_abandoned before it enters again.
+std::mutex asking; // none is asked as the slots go (shutdown)
+void ask_all_out() {
+    const std::lock_guard alone(asking);
+    if (!state.initialized || !install_kick()) return; // (without its handler the signal would end the process)
+    for (unsigned v = 0; v != max_vps; ++v) {
+        if (!vp_slots[v].inside.load(std::memory_order_seq_cst)) continue;
+        stop_vp(v);
+        vp_wake(v);
+    }
+}
+// The guest is left mid-run, by one VP that cannot go on or from outside: no other goes on either.
+void note_abandoned(const char *reason) {
+    static std::atomic<bool> noted{};
+    if (noted.exchange(true)) return;
+    std::snprintf(abandon_reason, sizeof abandon_reason, "%s", reason);
+    guest_abandoned.store(true, std::memory_order_seq_cst);
+    ask_all_out();
 }
 
 // Whether a VP may still use a translation older than the tables' `generation`: it runs, awake, and has not entered since.
@@ -1740,6 +1749,26 @@ void take_host_kick(vp_slot &s, kvm_run &run) {
 }
 } // namespace
 
+unsigned abandon(const char *reason, unsigned patience_ms) {
+    const unsigned inside = runs_inside.load();
+    const auto began = std::chrono::steady_clock::now();
+    const auto ms = [&] { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count(); };
+    note_abandoned(reason);
+    // (Asked again until all are out: one may have been about to enter, or to sleep, as it was asked.)
+    while (runs_inside.load() && ms() < patience_ms) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        ask_all_out();
+    }
+    const unsigned left = runs_inside.load();
+    std::fprintf(stderr, "[kvm] the guest left from outside (%s): %u of %u VPs out of the VM after %lld ms\n", reason, inside - std::min(inside, left), inside,
+                 static_cast<long long>(ms()));
+    return left;
+}
+
+const char *abandoned_reason() {
+    return guest_abandoned.load(std::memory_order_acquire) ? abandon_reason : nullptr;
+}
+
 int enter(int (*fn)(void *), void *arg) {
     mark_all_written();
     if (!state.initialized || !fn) return -1;
@@ -1857,12 +1886,17 @@ int enter(int (*fn)(void *), void *arg) {
     run.kvm_dirty_regs = 0;
     // From here a failure leaves the guest mid-run, with whatever it held (el1::abandoned_reason).
     struct abandon_on_failure {
+        vp_slot &slot;
         bool returned{};
+        explicit abandon_on_failure(vp_slot &s) : slot(s) { runs_inside.fetch_add(1), slot.inside.store(true, std::memory_order_seq_cst); }
         ~abandon_on_failure() {
+            slot.inside.store(false, std::memory_order_seq_cst);
             if (!returned) note_abandoned("its run in the VM stopped where KVM cannot follow (the [kvm] lines say where)");
+            runs_inside.fetch_sub(1);
         }
-    } running;
+    } running{slot};
     for (bool first = true;;) {
+        if (guest_abandoned.load(std::memory_order_acquire)) return -1;
         const bool many = many_vps.load(std::memory_order_acquire);
         if (many) {
             if (!first) take_host_kick(slot, run);
@@ -1961,6 +1995,10 @@ int enter(int (*fn)(void *), void *arg) {
 }
 
 bool shutdown() {
+    // (A guest left mid-run: the other VPs' threads are on their way out. One that does not come keeps the VM.)
+    for (unsigned waited = 0; guest_abandoned.load() && runs_inside.load() && waited < 1000; ++waited) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (guest_abandoned.load() && runs_inside.load()) return false;
+    const std::lock_guard alone(asking);
     write_vp_profile();
     if (state.initialized && test_env("KVM_VP_STATS")) {
         const auto n = [](const std::atomic<uint64_t> &c) { return static_cast<unsigned long long>(c.load()); };
