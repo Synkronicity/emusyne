@@ -78,9 +78,14 @@ void core::free_stop() {
     free_dead = 0;
     iic.hold_ipis = true;
     if (ci.exit_census) ci.print_exit_census(); // (also at the end: the periodic block is the cycle tally's)
-    std::fprintf(stderr, "[xbox360] free running stopped at %llu machine cycles (%llu kicks); the audio's milliseconds: %llu by idle threads, %llu by thread 0\n",
+    std::fprintf(stderr, "[xbox360] free running stopped at %llu machine cycles (%llu kicks); the audio's milliseconds: %llu by the shared jobs' threads, %llu by the compile thread, %llu by the timeline's\n",
                  static_cast<unsigned long long>(machine_cycles), static_cast<unsigned long long>(free_kicks.load()),
-                 static_cast<unsigned long long>(audio_by_pool.load()), static_cast<unsigned long long>(audio_by_thread0.load()));
+                 static_cast<unsigned long long>(audio_by[AUDIO_BY_JOB].load()), static_cast<unsigned long long>(audio_by[AUDIO_BY_COMPILER].load()),
+                 static_cast<unsigned long long>(audio_by[AUDIO_BY_TIMELINE].load()));
+    {
+        const auto ms = [&](u32 k) { return static_cast<double>(audio_longest[k]) * 1e3 / static_cast<double>(host_clock.counter_hz); };
+        std::fprintf(stderr, "[xbox360] the audio's longest millisecond: the decoder's lock %.2f ms, decoding %.2f, the audio's lock %.2f, playing %.2f\n", ms(0), ms(1), ms(2), ms(3));
+    }
     if (const u64 n = ipi_writes.load()) std::fprintf(stderr, "[xbox360] IPIs written: %llu, %.0f host ticks each\n",
                                                       static_cast<unsigned long long>(n), static_cast<double>(ipi_ticks.load()) / static_cast<double>(n));
     hw_watch_report();
@@ -91,7 +96,8 @@ void core::free_stop() {
         std::fprintf(stderr, "[xbox360] SMC replies that waited behind another: %llu; not taken yet: %zu\n",
                      static_cast<unsigned long long>(smc.replies_behind), smc.replies.size());
     for (const auto &[what, l] : {std::pair{"milliseconds", late_ms}, std::pair{"vertical blanks", late_blank},
-                                  std::pair{"thread, awake for a millisecond", late_rise}, std::pair{"waits for the machine's lock", late_lock}})
+                                  std::pair{"thread, awake for a millisecond", late_rise}, std::pair{"waits for the machine's lock", late_lock},
+                                  std::pair{"audio milliseconds, begun after they were queued", late_audio}})
         if (l.count)
             std::fprintf(stderr, "[xbox360] the clock's %s: %llu, %.3f ms late on average, %llu over 1 ms, %llu over 5 ms, the worst %.2f ms (frame %llu)\n", what,
                          static_cast<unsigned long long>(l.count), l.total / 3.2e6 / l.count, static_cast<unsigned long long>(l.over_1ms),

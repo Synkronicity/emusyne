@@ -241,7 +241,8 @@ struct core final : jsm_system {
             over_1ms += late > 3'200'000, over_5ms += late > 16'000'000;
             if (late > worst) worst = late, worst_frame = frame;
         }
-    } late_ms, late_blank, late_rise, late_lock; // and why: its thread awake that late, or waiting so long for the machine's lock
+    } late_ms, late_blank, late_rise, late_lock, // and why: its thread awake that late, or waiting so long for the machine's lock
+      late_audio; // the audio's millisecond begun, after it was queued (under the audio's lock)
     std::array<std::atomic<u64>, 3> pause_stages{}; // settle_kept_now's ticks: its pages waited for, the GPU's lock, the release
     std::array<u64, THREADS + 2> late_lock_owner{}; // over 1 ms, who held it (the last, none or no guest thread)
     // XBOX360_VBLANK_LOG=2: what the device thread did before a vertical blank that went out late (host counter ticks): when it
@@ -983,16 +984,24 @@ struct core final : jsm_system {
     void xma_work();
     // Free running, the audio's millisecond (the XMA decoder's service, the audio engines played on)
     // is work of its own, as the original Xbox's APU has a thread of its own: the timeline only
-    // notes the machine time it is owed up to and queues one job (submit_shared), which an idle
-    // thread takes; where none has within 2 ms, thread 0 does it after its steps, the machine's lock
-    // let go (audio_work claims it: the queued job then finds nothing to do). Never under the
-    // machine's lock, never holding up the timeline.
+    // notes the machine time it is owed up to and queues one job (submit_shared), which the helper
+    // takes (without one, an idle thread). Where none has within 2 ms, the compile thread is asked too,
+    // and does it after the compile it is at: never the clock's own thread, which would wait wherever
+    // the helper stands (a decoder's lock, a page of memory the host has to find first) and send no
+    // vertical blank for as long: 24.9 and 27.6 ms in two such milliseconds on a Steam Deck short of
+    // memory. Without a helper, the thread of the timeline does it after its steps, the machine's lock
+    // let go. Whoever comes first claims it (audio_work: a later one finds nothing to do).
     std::atomic<u64> audio_owed{};
     std::atomic<bool> audio_queued{};
-    u64 audio_queued_at{};
+    std::atomic<u64> audio_queued_at{};
     void audio_service(u64 now);
-    void audio_work(bool by_thread0 = false);
-    std::atomic<u64> audio_by_pool{}, audio_by_thread0{};
+    enum audio_server : u32 { AUDIO_BY_JOB, AUDIO_BY_COMPILER, AUDIO_BY_TIMELINE, AUDIO_SERVERS };
+    void audio_work(audio_server by = AUDIO_BY_JOB);
+    std::atomic<bool> audio_asked{}; // the compile thread is asked for the audio's millisecond
+    void ask_for_audio();
+    std::array<std::atomic<u64>, AUDIO_SERVERS> audio_by{};
+    // The longest of them, in host counter ticks: the decoder's lock waited for, the decoding, the audio's lock, the playing.
+    std::array<u64, 4> audio_longest{};
     void queue_audio(u64 now);
     // The GPU's own lock (rule 5): its command processor runs a ring's new commands where the CPU
     // writes its write pointer, ~145 us each at the dashboard, and under the machine's lock that
