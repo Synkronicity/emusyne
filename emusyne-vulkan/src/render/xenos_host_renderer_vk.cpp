@@ -390,6 +390,8 @@ void xenos_host_renderer::program_watch::look_at_disc(X::core &cp, xenos_host_re
                             }
                             look_in_executable(loaded, at, found, again);
                         }
+                    // (What a stream or an executable read beyond the step goes with the steps it lies in.)
+                    if (cp.disc_looked) cp.disc_looked(from, std::min(STEP, size - from));
                 }
             }
             if (!whole) break;
@@ -445,6 +447,7 @@ void xenos_host_renderer::program_watch::look_at_disc(X::core &cp, xenos_host_re
                 bool with_running = false;
                 const std::vector<u8> loaded = cp.executable_image(cp.disc_image.subspan(at, std::min(size - at, EXECUTABLE_MOST)), i < 2 ? std::span<const u8>(hypervisor) : std::span<const u8>(), with_running);
                 if (!loaded.empty()) look_in_executable(loaded, at, found, again);
+                if (cp.disc_looked) cp.disc_looked(at, std::min(size - at, EXECUTABLE_MOST));
             }
             std::fprintf(stderr, "[xenos disc] %llu more programs in %llu executables that the running console's keys opened, %.1f s after its kernel was up\n",
                          static_cast<unsigned long long>(in_executables - before), static_cast<unsigned long long>(executables - opened_before),
