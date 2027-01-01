@@ -221,6 +221,17 @@ static const LooseEntry *find_loose_hash_match(const std::vector<LooseEntry> &en
     return nullptr;
 }
 
+// A folder's path with the separators of the computer it is on: Windows takes both kinds, and the default folder was
+// stored and shown with both (the user's folder with backslashes, then "/Documents/xbox360").
+static std::string with_own_separators(std::string path)
+{
+#if defined(_WIN32)
+    for (char &c : path)
+        if (c == '/') c = '\\';
+#endif
+    return path;
+}
+
 std::string bios_default_dir(const char *slug)
 {
 #if defined(_WIN32)
@@ -229,7 +240,7 @@ std::string bios_default_dir(const char *slug)
     const char *home = getenv("HOME");
 #endif
     if (!home || !home[0]) home = ".";
-    return std::string(home) + "/Documents/" + slug;
+    return with_own_separators(std::string(home) + "/Documents/" + slug);
 }
 
 std::string bios_get_dir(jsm::systems sys, const AppSettings &s)
@@ -238,7 +249,7 @@ std::string bios_get_dir(jsm::systems sys, const AppSettings &s)
     if (!mode || !mode->firmware) return {};
     const std::string directory_id(mode->firmware->directory_id);
     std::string stored = s.get_bios_dir(directory_id.c_str());
-    return stored.empty() ? bios_default_dir(directory_id.c_str()) : stored;
+    return stored.empty() ? bios_default_dir(directory_id.c_str()) : with_own_separators(stored);
 }
 
 void bios_set_dir(jsm::systems sys, const char *dir, AppSettings &s)
