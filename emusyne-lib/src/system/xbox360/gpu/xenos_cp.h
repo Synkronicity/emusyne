@@ -116,6 +116,9 @@ struct core {
     // three minutes into play, on a computer with 14.5 GB that had to compress other memory for them). The game's own reads bring
     // back what they need. Called with disc_moves held; not set without a disc.
     std::function<void(u64 from, u64 bytes)> disc_looked;
+    // Asked before the image is read from `from` to `to`, as a folder's files are opened when they are first needed: how far it may
+    // be read (the end of the file that holds the last byte; of a plain image all), 0 where it cannot be. Called and set as disc_looked.
+    std::function<u64(u64 from, u64 to)> disc_needed;
     // Stops those threads: the machine calls it before it goes (core::~core), as an app quitting lets its machine go before the host
     // renderer, whose look for programs then read RAM that was gone (a crash at the exit, 2026-12-30).
     std::function<void()> stop_readers;

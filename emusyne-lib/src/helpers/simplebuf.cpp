@@ -1,8 +1,10 @@
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
 #include <cerrno>
+#include <mutex>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -175,7 +177,60 @@ namespace {
 constexpr ULONG REPLACE_PLACEHOLDER = 0x4000, RESERVE_PLACEHOLDER = 0x40000, PRESERVE_PLACEHOLDER = 0x2;
 using virtual_alloc2 = PVOID(WINAPI *)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, void *, ULONG);
 using map_view3 = PVOID(WINAPI *)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, void *, ULONG);
+enum file_state : u8 { SHUT, MAPPED, REFUSED }; // (REFUSED: said so once, and tried again at the next read)
 } // namespace
+
+struct simplebuf8::files_later {
+    explicit files_later(const disc_layout &layout) : files(layout.files), state(layout.files.size()) {}
+    std::vector<disc_layout::file> files;
+    std::vector<std::atomic<u8>> state;
+    size_t placed{}; // the files that have their place: a view or a placeholder
+    u64 page{};
+    map_view3 view{};
+    std::mutex opening;
+
+    [[nodiscard]] u64 whole(size_t n) const { return (files[n].bytes + page - 1) / page * page; }
+    // The first file whose place ends behind this one.
+    [[nodiscard]] size_t first(u64 offset) const {
+        size_t n = static_cast<size_t>(std::upper_bound(files.begin(), files.end(), offset, [](u64 at, const disc_layout::file &f) { return at < f.at; }) - files.begin());
+        if (n && files[n - 1].at + whole(n - 1) > offset) --n;
+        return n;
+    }
+    bool open(size_t n, u8 *all) {
+        const std::lock_guard held(opening);
+        if (state[n].load(std::memory_order_relaxed) == MAPPED) return true; // another thread's, meanwhile
+        const disc_layout::file &f = files[n];
+        const HANDLE file = CreateFileA(f.path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        DWORD why = file == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+        LARGE_INTEGER size{};
+        const bool same = !why && GetFileSizeEx(file, &size) && static_cast<u64>(size.QuadPart) == f.bytes;
+        const HANDLE mapping = same ? CreateFileMappingA(file, nullptr, PAGE_READONLY, 0, 0, nullptr) : nullptr;
+        // The view's size in bytes: one in whole pages, past the file's end, is refused (ERROR_ACCESS_DENIED). It fills its last page.
+        const bool ok = mapping && view(mapping, nullptr, all + f.at, 0, static_cast<SIZE_T>(f.bytes), REPLACE_PLACEHOLDER, PAGE_READONLY, nullptr, 0);
+        if (same && !ok) why = GetLastError();
+        // (The view keeps the file open.)
+        if (mapping) CloseHandle(mapping);
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+        if (!ok && state[n].load(std::memory_order_relaxed) != REFUSED)
+            std::fprintf(stderr, "[disc] %s %s (Windows error %lu): what the game reads of it fails\n", f.path.c_str(),
+                         same || why ? "cannot be read" : "is not as long as it was", why);
+        state[n].store(ok ? MAPPED : REFUSED, std::memory_order_release);
+        return ok;
+    }
+};
+
+bool simplebuf8::open_files(u64 offset, u64 length) const {
+    if (offset > sz || length > sz - offset) return false;
+    bool all = true;
+    for (size_t n = length ? later->first(offset) : later->files.size(); n < later->files.size() && later->files[n].at < offset + length; ++n)
+        if (later->state[n].load(std::memory_order_acquire) != MAPPED) all &= later->open(n, ptr);
+    return all;
+}
+
+u64 simplebuf8::file_after(u64 offset) const {
+    const auto n = std::upper_bound(later->files.begin(), later->files.end(), offset, [](u64 at, const disc_layout::file &f) { return at < f.at; });
+    return n == later->files.end() ? sz : n->at;
+}
 
 bool simplebuf8::map_layout(const disc_layout &layout, std::string &error) {
     release();
@@ -210,6 +265,9 @@ bool simplebuf8::map_layout(const disc_layout &layout, std::string &error) {
         }
         return true;
     };
+    later = std::make_shared<files_later>(layout);
+    later->page = page;
+    later->view = view3;
     bool ok = true;
     if (const u64 head = up(layout.head.size(), page); head) {
         ok = cut(head) && alloc2(nullptr, all, static_cast<SIZE_T>(head), MEM_RESERVE | MEM_COMMIT | REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0);
@@ -221,25 +279,10 @@ bool simplebuf8::map_layout(const disc_layout &layout, std::string &error) {
     }
     for (size_t n = 0; n < layout.files.size() && ok; ++n) {
         const disc_layout::file &f = layout.files[n];
-        ok = gap(f.at);
+        ok = gap(f.at) && cut(later->whole(n));
         if (!ok) break;
-        const HANDLE file = CreateFileA(f.path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        LARGE_INTEGER size{};
-        const bool same = file != INVALID_HANDLE_VALUE && GetFileSizeEx(file, &size) && static_cast<u64>(size.QuadPart) == f.bytes;
-        const HANDLE mapping = same ? CreateFileMappingA(file, nullptr, PAGE_READONLY, 0, 0, nullptr) : nullptr;
-        const u64 whole = up(f.bytes, page);
-        // The view's size in bytes: one in whole pages, past the file's end, is refused (ERROR_ACCESS_DENIED). It fills its last page.
-        ok = mapping && cut(whole) && view3(mapping, nullptr, all + at, 0, static_cast<SIZE_T>(f.bytes), REPLACE_PLACEHOLDER, PAGE_READONLY, nullptr, 0);
-        const DWORD why = ok ? 0 : GetLastError();
-        // (The view keeps the file open.)
-        if (mapping) CloseHandle(mapping);
-        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
-        if (!ok) {
-            error = f.path + (same ? " could not be mapped (Windows error " + std::to_string(why) + ")" : std::string(" cannot be read, or has changed"));
-            break;
-        }
-        pieces.push_back({all + at, false});
-        at += whole;
+        later->placed = n + 1;
+        at += later->whole(n);
     }
     ok = ok && gap(total);
     if (zeros) CloseHandle(zeros);
@@ -247,7 +290,7 @@ bool simplebuf8::map_layout(const disc_layout &layout, std::string &error) {
     map_len = static_cast<size_t>(total);
     kept_head = layout.head.size();
     if (!ok) {
-        if (error.empty()) error = "the disc could not be put together in memory";
+        error = "the disc could not be put together in memory (Windows error " + std::to_string(GetLastError()) + ")";
         if (at < total) VirtualFree(all + at, 0, MEM_RELEASE);
         release();
         return false;
@@ -294,6 +337,11 @@ bool simplebuf8::map_layout(const disc_layout &layout, std::string &error) {
     mask = sz - 1;
     return true;
 }
+
+// (Every file is mapped at the start here.)
+struct simplebuf8::files_later {};
+bool simplebuf8::open_files(u64, u64) const { return true; }
+u64 simplebuf8::file_after(u64) const { return sz; }
 #endif
 
 bool simplebuf8::flush(u64 offset, u64 length) {
@@ -345,6 +393,11 @@ void simplebuf8::release()
         if (pieces.empty()) UnmapViewOfFile(map_base);
         for (const auto &[piece, memory] : pieces) memory ? VirtualFree(piece, 0, MEM_RELEASE) : UnmapViewOfFile(piece);
         pieces.clear();
+        for (size_t n = 0; later && n < later->placed; ++n) {
+            void *const place = static_cast<u8 *>(map_base) + later->files[n].at;
+            later->state[n].load(std::memory_order_acquire) == MAPPED ? UnmapViewOfFile(place) : VirtualFree(place, 0, MEM_RELEASE);
+        }
+        later.reset();
         if (map_h1) CloseHandle(static_cast<HANDLE>(map_h1));
         if (map_h0) CloseHandle(static_cast<HANDLE>(map_h0));
 #else
@@ -378,6 +431,7 @@ void simplebuf8::steal(simplebuf8 &o)
     map_locked = o.map_locked;
     kept_head = std::exchange(o.kept_head, 0);
     pieces = std::exchange(o.pieces, {});
+    later = std::exchange(o.later, {});
     o.ptr = nullptr; o.sz = 0; o.mask = 0;
     o.map_base = nullptr; o.map_len = 0; o.map_fd = -1; o.map_h0 = nullptr; o.map_h1 = nullptr;
     o.map_locked = false;
