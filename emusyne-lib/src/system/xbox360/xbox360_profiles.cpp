@@ -1,8 +1,8 @@
-// Profiles for the players who have none. A game with split screen (Hydro Thunder Hurricane) wants each player signed in to a
-// profile, and the console makes one only by hand: a name typed with a controller, for each player. Where more controllers are
-// connected than the hard drive has profiles, the missing ones are made as a title starts (the guest patch "profiles for more
-// players", xbox360_patches.cpp), by XAM's own code, so that they are what the console would have made: offline profiles named
-// Player2 and on, in the sign-in list from then on. With one controller and one profile nothing is ever written.
+// Three profiles on every hard drive, one for each controller. A game with split screen (Hydro Thunder Hurricane) wants each
+// player signed in to a profile, and the console makes one only by hand: a name typed with a controller, for each player. Where
+// the drive has fewer than three, the missing ones are made as a title starts (the guest patch "three profiles", xbox360_patches.cpp),
+// by XAM's own code, so that they are what the console would have made: offline profiles named Player2 and on (Player1 too on a
+// drive with none), in the sign-in list from then on. However many controllers are there: one may be switched on later.
 #include <array>
 #include <cstdio>
 #include <vector>
@@ -37,13 +37,10 @@ bool core::make_profiles_call(PPC::core &c, u64 &cycles) {
     cycles = 0;
     auto &r = c.regs;
     const u64 here = c.cia;
-    // The next profile to make: one for each controller past the profiles there are, by the first player's number that is free; 0: none.
+    // The next profile to make, by the first player's number that is free; 0: the drive has one for each controller port.
     const auto missing = [&]() -> u64 {
-        size_t players = 0;
-        for (const auto &port : controller_ports) players += port.plugged != nullptr;
-        if (players < 2) return 0;
         const std::vector<u64> there = drive_profiles();
-        if (there.size() >= players) return 0;
+        if (!sata_hdd.link.device_attached || there.size() >= controller_ports.size()) return 0;
         for (u64 n = there.empty() ? 1 : 2; n <= 4; ++n)
             if (const u64 xuid = xbox360_content::PLAYER_PROFILE + n; std::ranges::find(there, xuid) == there.end()) return xuid;
         return 0;
@@ -74,19 +71,21 @@ bool core::make_profiles_call(PPC::core &c, u64 &cycles) {
             make_profiles_args[0] = r.gpr[3], make_profiles_args[1] = r.gpr[4];
             if (make(xuid)) return true;
             r.gpr[1] = caller;
-            make_profiles_now = make_profiles_step::failed;
+            make_profiles_now = make_profiles_step::done;
             std::fprintf(stderr, "[xbox360] no profile made for player %u: no room for its account on the title's stack\n", static_cast<u32>(xuid & 15));
+        } else {
+            make_profiles_now = make_profiles_step::done; // (the drive is not looked at again till the next power-on)
         }
     } else if (make_profiles_now == make_profiles_step::making && r.gpr[1] == make_profiles_sp) {
         const u32 result = static_cast<u32>(r.gpr[3]), player = static_cast<u32>(make_profiles_xuid & 15);
         if (static_cast<i32>(result) < 0) {
             std::fprintf(stderr, "[xbox360] no profile made for player %u: XAM answered %08x\n", player, result);
-            make_profiles_now = make_profiles_step::failed; // (not asked again till the next power-on)
+            make_profiles_now = make_profiles_step::done; // (not asked again till the next power-on)
         } else {
             std::fprintf(stderr, "[xbox360] a profile for player %u made on the hard drive: Player%u\n", player, player);
             const u64 made = make_profiles_xuid, next = missing();
             if (next && next != made && make(next)) return true;
-            make_profiles_now = next == made ? make_profiles_step::failed : make_profiles_step::waiting;
+            make_profiles_now = make_profiles_step::done;
         }
         leave();
     }

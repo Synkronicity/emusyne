@@ -1265,8 +1265,8 @@ struct core final : jsm_system {
     // The profile on the hard drive that is signed in at the start (xbox360_content::last_profile): its offline XUID, 0 for none.
     u64 drive_profile();
     std::vector<u64> drive_profiles();
-    // Profiles for the players who have none (xbox360_profiles.cpp): how far that is, the caller's registers over it.
-    enum class make_profiles_step : u8 { waiting, making, failed } make_profiles_now{};
+    // Three profiles on the hard drive (xbox360_profiles.cpp): how far that is since power-on, the caller's registers over it.
+    enum class make_profiles_step : u8 { waiting, making, done } make_profiles_now{};
     u64 make_profiles_sp{}, make_profiles_lr{}, make_profiles_args[2]{}, make_profiles_xuid{};
     bool make_profiles_call(PPC::core &c, u64 &cycles);
     // Bytes put into the running thread's memory by its addresses, as its own stores are; false where a page is not there.

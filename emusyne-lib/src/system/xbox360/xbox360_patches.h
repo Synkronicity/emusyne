@@ -73,8 +73,8 @@ enum class native_call : u32 {
     // hard drive is started there, by XAM's own call (core::start_title_call, xbox360_start_title.cpp). Then the
     // displaced mflr and XAM's own code.
     start_title,
-    // The 17559 XAM's XamNotifyCreateListener, which every title and the dashboard call as they start: where more controllers
-    // are connected than the hard drive has profiles, the missing ones are made there, by XAM's own code
+    // The 17559 XAM's XamNotifyCreateListener, which every title and the dashboard call as they start: where the hard drive
+    // has fewer than three profiles, the missing ones are made there, by XAM's own code
     // (core::make_profiles_call, xbox360_profiles.cpp). Then the displaced mflr and XAM's own code.
     make_profiles,
 };

@@ -309,16 +309,16 @@ std::vector<guest_patch> make() {
                         expect, {{XAM_GET_LAUNCH_DATA, native_call_word(native_call::start_title)}}, true, true});
     }
 
-    // Profiles for players 2 to 4 (the owner's wish, 2027-01-01): a game with split screen wants each player signed in, and the console
-    // has one profile made by hand, by a controller, for each. Applied with "Sign in at start" on alone.
+    // Three profiles on every drive (the owner's wish, 2027-01-01): a game with split screen wants each player signed in, and the
+    // console has one profile made by hand, by a controller, for each. Applied with "Sign in at start" on alone.
     {
         auto expect = run(XAM_NOTIFY_CREATE_LISTENER, std::array<u32, 8>{HOST_CALL_DISPLACED, 0x9181fff8, 0xfbc1ffe8, 0xfbe1fff0, 0x9421ff90,
                                                                         0x7c7f1b78, 0x7c9e2378, 0x483c8e31});
         for (const auto &e : run(XAM_WRITE_NEW_PROFILE, std::array<u32, 6>{0x21660000, 0x38c00000, 0x7d6b5910, 0x556b003c, 0x38eb0003, 0x4bfffbec}))
             expect.push_back(e);
-        list.push_back({"profiles for more players (17559)", "xbox360 XAM",
-                        "XAM's XamNotifyCreateListener (17559: 0x816A9378), which a title calls as it starts: where more controllers are connected "
-                        "than the hard drive has profiles, XAM makes the missing ones (Player2 and on: 0x81686D78, where its own XamProfileCreate "
+        list.push_back({"three profiles (17559)", "xbox360 XAM",
+                        "XAM's XamNotifyCreateListener (17559: 0x816A9378), which a title calls as it starts: where the hard drive has fewer than "
+                        "three profiles, XAM makes the missing ones (Player2 and on: 0x81686D78, where its own XamProfileCreate "
                         "ends); its own code then runs",
                         expect, {{XAM_NOTIFY_CREATE_LISTENER, native_call_word(native_call::make_profiles)}}, true, true});
     }
