@@ -16279,6 +16279,17 @@ bool imgui_emusyne_app::machine_can_run(jsm::systems system)
     const bool needs_vm = el1::default_resident() &&
         (x86 || (system == jsm::systems::DREAMCAST && el1::dreamcast_resident()) || (system == jsm::systems::XBOX360 && el1::x360_resident()));
     const bool cannot_run = x86 && el1::x86_machines_cannot_run();
+    // A machine cut off as it ran (gui_mt_stop) keeps its drives, and the host's VM: none runs in it after that one.
+    if (needs_vm && !legacy_requested && el1::abandoned_reason()) {
+        std::fprintf(stderr, "[emusyne] %s not started: the machine before it was cut off as it ran (%s)\n", AppSettings::sys_to_label(system),
+                     el1::abandoned_reason());
+        load_error_title = "Quit Emusyne and start it again to play this game.";
+        load_error_message = "The game before it did not close properly and had to be cut off. It may still hold the hard drive, so no other game can "
+                             "start until then.";
+        load_error_whp = false;
+        show_load_error = true;
+        return false;
+    }
     if ((!needs_vm || resident_ready || legacy_requested) && !cannot_run) return true;
     std::fprintf(stderr, "[emusyne] %s cannot run: %s\n", AppSettings::sys_to_label(system), el1::unavailable_reason);
     load_error_title = std::string(AppSettings::sys_to_label(system)) + " cannot run on this PC yet.";
