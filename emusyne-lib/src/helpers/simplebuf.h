@@ -22,8 +22,8 @@ struct simplebuf8 {
     bool map_layout(const disc_layout &layout, std::string &error);
     // These bytes are about to be read: asked before every read of a layout. On Windows its files are opened and mapped as they are
     // first needed, and until then their place is no memory: the host looks at a file when it is first opened (5 to 12 ms each, a
-    // disc of 20,137 files more than 80 s before its game began). False where one of them cannot be read. From any thread.
-    [[nodiscard]] bool need(u64 offset, u64 length) const { return !later || open_files(offset, length); }
+    // disc of 20,137 files more than 80 s before its game began). False where one of them cannot be read, and past the end. From any thread.
+    [[nodiscard]] bool need(u64 offset, u64 length) const { return offset <= sz && length <= sz - offset && (!later || open_files(offset, length)); }
     // Where the next file of a layout begins after the one at this place; the end of it all after the last, and where this is none.
     [[nodiscard]] u64 next_file(u64 offset) const { return later ? file_after(offset) : sz; }
     bool flush(u64 offset, u64 length);

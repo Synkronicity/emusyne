@@ -953,9 +953,7 @@ void full_system::setup_aux_persistent_stores()
 
     std::string stem = "bios";
     if (!ROMs.files.empty()) {
-        std::filesystem::path rp =
-            std::filesystem::path(ROMs.files[0].path) / ROMs.files[0].name;
-        stem = rp.stem().string();
+        stem = game_file_stem();
     }
 
     for (physical_io_device *pio_ptr : live_pios()) {
@@ -1062,13 +1060,44 @@ std::string full_system::removable_storage_scope_label(const physical_io_device 
 
 std::string full_system::xbox_disc() const { return xbox_disc_path(sys, machine.get(), construction_request); }
 
+std::string full_system::folder_game() const {
+    if (!sys || (sys->kind != jsm::systems::XBOX && sys->kind != jsm::systems::XBOX360)) return {};
+    std::filesystem::path at;
+    if (const std::string disc = xbox_disc_path(sys, machine.get(), construction_request); !disc.empty()) at = disc;
+    else if (!ROMs.files.empty()) at = std::filesystem::path(ROMs.files[0].path) / ROMs.files[0].name;
+    else return {};
+    const bool x360 = sys->kind == jsm::systems::XBOX360;
+    const std::vector<std::string> folders = app_settings ? app_settings->games_folders(x360 ? "xbox360" : "xbox", {sys->kind}) : std::vector<std::string>();
+    // (Asked for at every frame of a menu: looked up once for a disc and the games folders.)
+    std::string asked = at.string();
+    for (const std::string &folder : folders) asked += '|' + folder;
+    static std::mutex lock;
+    static std::string asked_last, name_last;
+    const std::lock_guard<std::mutex> held(lock);
+    if (asked != asked_last) {
+        const std::filesystem::path folder = game_files_folder(at);
+        name_last = folder.empty() ? std::string() : folder_game_name(folder, folders);
+        asked_last = std::move(asked);
+    }
+    return name_last;
+}
+
+std::string full_system::game_file_stem() const {
+    if (std::string name = folder_game(); !name.empty()) {
+        for (size_t at = 0; (at = name.find('/', at)) != std::string::npos; at += 3) name.replace(at, 1, " - ");
+        return name;
+    }
+    if (ROMs.files.empty()) return {};
+    return (std::filesystem::path(ROMs.files[0].path) / ROMs.files[0].name).stem().string();
+}
+
 std::string full_system::removable_storage_game() const {
+    if (!folder_game().empty()) return game_file_stem();
     if (sys && sys->kind == jsm::systems::XBOX) {
         const std::string disc = xbox_disc_path(sys, machine.get(), construction_request);
         return disc.empty() ? std::string() : std::filesystem::path(disc).stem().string();
     }
-    if (ROMs.files.empty()) return {};
-    return (std::filesystem::path(ROMs.files[0].path) / ROMs.files[0].name).stem().string();
+    return game_file_stem();
 }
 
 std::string full_system::scratch_card_path(const physical_io_device &pio) {
@@ -2679,9 +2708,7 @@ void full_system::apply_core_options(AppSettings &settings, const char *core_key
     if (pending_sram.valid && pending_sram.ps && !pending_sram.ps->ready_to_use) {
         std::string stem = "bios";
         if (!ROMs.files.empty()) {
-            std::filesystem::path rp =
-                std::filesystem::path(ROMs.files[0].path) / ROMs.files[0].name;
-            stem = rp.stem().string();
+            stem = game_file_stem();
         }
         char sram_path[700];
         snprintf(sram_path, sizeof(sram_path), "%s/%s.sram", sram_save_dir.c_str(), stem.c_str());
@@ -3998,9 +4025,7 @@ void full_system::get_slot_path(char *pth, size_t sz, i32 slot) const
         // BIOS-only boot: include the exact machine so variants do not share slots.
         snprintf(pth, sz, "%s/%sbios.slot%d.jsst", dir.c_str(), prefix.c_str(), slot);
     } else {
-        const read_file_buf *rfb = &ROMs.files[0];
-        std::filesystem::path p = std::filesystem::path(rfb->path) / rfb->name;
-        std::string stem = p.stem().string();
+        const std::string stem = game_file_stem();
         snprintf(pth, sz, "%s/%s%s.slot%d.jsst", dir.c_str(), prefix.c_str(), stem.c_str(), slot);
     }
 }
@@ -4367,7 +4392,8 @@ const std::string &full_system::display_name() {
     if (!machine_bundle_name.empty()) return machine_bundle_name;
     if (rom_title.empty() && !ROMs.files.empty()) {
         const read_file_buf &file = ROMs.files[0];
-        rom_title = std::filesystem::path(file.name[0] ? file.name : file.path).stem().string();
+        rom_title = folder_game();
+        if (rom_title.empty()) rom_title = std::filesystem::path(file.name[0] ? file.name : file.path).stem().string();
     }
     return rom_title;
 }
@@ -4431,6 +4457,11 @@ std::string full_system::compute_port_layout_key() const {
         }
     }
 #endif
+    // A game's files in a folder: its path under the games folder, as many games have a "Disk 1".
+    if (std::string name = folder_game(); !name.empty()) {
+        std::transform(name.begin(), name.end(), name.begin(), [](u8 c) { return static_cast<char>(std::tolower(c)); });
+        return "file:" + name;
+    }
     // The game file's own name, so moving the library keeps its layout: a multi-file image (a sheet and its
     // tracks) by the folder that holds it; a game launched from a folder by that folder's name.
     std::filesystem::path media;
@@ -4454,6 +4485,7 @@ std::string full_system::compute_port_layout_key() const {
 std::string full_system::peripheral_profile_game_id() const {
     if (!sys || !machine || !machine->devices || !construction_request.mode) return {};
     if (!machine_bundle_id.empty()) return "machine:" + machine_bundle_id;
+    if (std::string name = folder_game(); !name.empty()) return name;
     for (const resource_reference_description &reference : construction_request.mode->launch_resources) {
         const resource_description *resource = get_hardware_catalog().find_resource(reference.device_type_id,
             reference.resource_id);

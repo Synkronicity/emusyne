@@ -1791,6 +1791,29 @@ void AppSettings::set_stick_as_dpad(bool v)
     set<setting::stick_as_dpad>(v);
 }
 
+std::vector<std::string> AppSettings::games_folders(std::string_view family_id, const std::vector<jsm::systems> &systems) const
+{
+    std::vector<std::string> folders;
+    const std::string list = get_console_value(("folders." + std::string(family_id)).c_str());
+    if (!list.empty()) {
+        for (size_t at = 0; at <= list.size();) {
+            const size_t bar = std::min(list.find('|', at), list.size());
+            if (bar > at) folders.push_back(list.substr(at, bar - at));
+            at = bar + 1;
+        }
+        return folders;
+    }
+    std::string folder = get_console_value(("folder." + std::string(family_id)).c_str());
+    std::error_code ec;
+    for (const jsm::systems system : systems) {
+        if (!folder.empty()) break;
+        std::string last = get_last_dir(system);
+        if (!last.empty() && std::filesystem::is_directory(last, ec)) folder = std::move(last);
+    }
+    if (!folder.empty()) folders.push_back(std::move(folder));
+    return folders;
+}
+
 std::string AppSettings::get_console_value(const char *key) const
 {
     if (!key || !m_ini.has("console")) return {};

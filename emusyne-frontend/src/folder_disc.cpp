@@ -262,3 +262,19 @@ fs::path game_files_folder(const fs::path &picked) {
     if (fs::is_regular_file(picked, ec)) return starts_a_game(picked) ? picked.parent_path() : fs::path{};
     return fs::is_directory(picked, ec) && !game_program(picked).empty() ? picked : fs::path{};
 }
+
+std::string folder_game_name(const fs::path &folder, const std::vector<std::string> &games_folders) {
+    const auto whole = [](const fs::path &p) {
+        std::error_code ec;
+        const fs::path a = fs::absolute(p, ec).lexically_normal();
+        return a.has_filename() ? a : a.parent_path(); // (without a last separator)
+    };
+    const fs::path game = whole(folder);
+    std::string name = game.filename().generic_string();
+    for (const std::string &root : games_folders) {
+        const fs::path under = game.lexically_relative(whole(root));
+        if (under.empty() || under == "." || *under.begin() == "..") continue;
+        if (std::string longer = under.generic_string(); longer.size() > name.size()) name = std::move(longer);
+    }
+    return name;
+}

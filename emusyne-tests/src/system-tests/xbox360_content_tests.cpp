@@ -478,6 +478,9 @@ void in_the_games_list(const fs::path &dir) {
     write(games / "Loose Files" / "extra.iso", std::vector<u8>(4096));
     write(games / "Loose Files" / "data" / "inside", make_package({.name = "Inside It", .licenses = {{ANYONE, 1}}}));
     write(games / "Loose Files" / "data" / "more" / "default.xex", std::vector<u8>(4096));
+    // A set of discs, each in a folder: by the path, as other sets have a "Disk 1" too.
+    write(games / "Set of Two" / "Disk 1" / "default.xex", std::vector<u8>(4096));
+    write(games / "Set of Two" / "Disk 2" / "default.xex", std::vector<u8>(4096));
     library_request request;
     request.family_id = "xbox360";
     request.folders = {games.string()};
@@ -497,15 +500,18 @@ void in_the_games_list(const fs::path &dir) {
         check(results.size() >= 1, "a list came");
         if (results.empty()) return;
         const std::vector<library_entry> &list = results.front().games;
-        check(list.size() == 6, "four titles, a disc and a game's folder: " + std::to_string(list.size()));
-        if (list.size() != 6) return;
+        check(list.size() == 8, "four titles, a disc and three games' folders: " + std::to_string(list.size()));
+        if (list.size() != 8) return;
         check(list[0].label == "Apple Demo" && list[1].label == "Loose Files" && list[2].label == "Middle" && list[3].label == "Night Game" &&
-                  list[4].label == "Packed Game" && list[5].label == "Zebra Arcade", "by the names in the packages, in order");
+                  list[4].label == "Packed Game" && list[7].label == "Zebra Arcade", "by the names in the packages, in order");
         check(list[1].path == (games / "Loose Files" / "Default.XEX").string() && list[1].system == jsm::systems::XBOX360, "a folder's program: " + list[1].path);
         check(list[3].detail.ends_with((fs::path("xbla") / "Night Game").string()), "its own folder, not the console's: " + list[3].detail);
         check(list[4].path == (games / "Packed.zip").string() && list[4].system == jsm::systems::XBOX360, "one in a zip: " + list[4].path);
         check(list[0].detail.find("Demo, trial") != std::string::npos && list[0].detail.find("sub") != std::string::npos, list[0].detail);
-        check(list[5].detail.find("Arcade, full game") != std::string::npos && list[5].system == jsm::systems::XBOX360 && !list[5].machine, list[5].detail);
+        check(list[5].label == (fs::path("Set of Two") / "Disk 1").string() && list[6].label == (fs::path("Set of Two") / "Disk 2").string(),
+              "a set's discs by their path: " + list[5].label + ", " + list[6].label);
+        check(list[5].detail.find("Set of Two") == std::string::npos, "said once: " + list[5].detail);
+        check(list[7].detail.find("Arcade, full game") != std::string::npos && list[7].system == jsm::systems::XBOX360 && !list[7].machine, list[7].detail);
     }
 }
 } // namespace

@@ -160,6 +160,14 @@ int main() {
 #endif
     check(game_files_folder(dir) == dir && game_files_folder(dir / "default.xex") == dir, "the folder, or the program in it");
     check(game_files_folder(dir / "nxeart").empty() && game_files_folder(dir / "Media").empty(), "another file, a folder without a program");
+    // Its name among the others: two games' second discs are two names.
+    const fs::path games = dir.parent_path() / "games";
+    const std::vector<std::string> one{games.string()};
+    check(folder_game_name(games / "MGS5" / "Disk 1", one) == "MGS5/Disk 1" && folder_game_name(games / "MGS5" / "Disk 2", one) == "MGS5/Disk 2", "a disc of a set");
+    check(folder_game_name(games / "Blue Dragon" / "Disk 1" / "", {games.string() + "/"}) == "Blue Dragon/Disk 1", "with separators at the ends");
+    check(folder_game_name(games / "Halo 3", one) == "Halo 3" && folder_game_name(games / "Halo 3", {}) == "Halo 3", "a game by itself, and with no games folder");
+    check(folder_game_name(games / "MGS5" / "Disk 1", {(games / "MGS5").string(), games.string()}) == "MGS5/Disk 1", "the outermost games folder's");
+    check(folder_game_name(games / "Halo 3", {(games / "Halo 3").string(), (dir / "elsewhere").string()}) == "Halo 3", "one that is a games folder itself");
     write(dir / "Caf\xc3\xa9.txt", {1});
     check(!open_folder_disc(dir, error) && !error.empty(), "a name no disc can hold is refused");
     fs::remove_all(dir);
