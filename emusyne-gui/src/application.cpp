@@ -1701,7 +1701,7 @@ std::string xbox_tiny_targets_name(AppSettings &settings, int value)
 static float g_play_pixels_per_frame_pixel = 1.0f;
 // The game image's height in its own pixels, as the window last drew it (0: not drawn yet).
 static float g_play_frame_height = 0.0f;
-// The running Xbox game's settings id (full_system::game_settings_id, which reads the disc's path), made again
+// The running Xbox or Xbox 360 game's settings id (full_system::game_settings_id, which reads the disc's path), made again
 // only when the system or its disc title changes.
 [[maybe_unused]] static const std::string &xbox_game_id(full_system *fsys)
 {
@@ -1712,6 +1712,9 @@ static float g_play_frame_height = 0.0f;
     u32 title = 0;
 #if EMUSYNE_HAS_CORE(xbox)
     if (sys && fsys->sys->kind == jsm::systems::XBOX) title = static_cast<const XBOX::core *>(fsys->sys)->disc_title;
+#endif
+#if EMUSYNE_HAS_CORE(xbox360)
+    if (sys && fsys->sys->kind == jsm::systems::XBOX360) title = static_cast<const XBOX360::core *>(fsys->sys)->disc_title_id;
 #endif
     if (sys != for_sys || title != for_title) {
         id = sys ? fsys->game_settings_id() : std::string();
@@ -22778,7 +22781,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
         if (app.fsys && app.fsys->sys && app.which == jsm::systems::XBOX360) {
             auto &x360 = *static_cast<XBOX360::core *>(app.fsys->sys);
             x360.display_follows.store(app.vrr_display, std::memory_order_relaxed);
-            x360.frame_limit.store(xbox_frame_limit_vblanks(app.settings, jsm::systems::XBOX360, app.fsys->game_settings_id(),
+            x360.frame_limit.store(xbox_frame_limit_vblanks(app.settings, jsm::systems::XBOX360, xbox_game_id(app.fsys),
                                                             app.fsys->output.display ? app.fsys->output.display->fps : 0.0),
                                    std::memory_order_relaxed);
         }
