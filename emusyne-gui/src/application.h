@@ -1146,7 +1146,6 @@ struct imgui_emusyne_app {
     u32 x360_disc_scan_title{};     // the starting game's; 0: its disc's title is not known
     bool x360_disc_scan_asking{};   // the question is up
     bool x360_disc_scanning{};      // this start reads the disc (the bar says so)
-    u64 x360_disc_scan_asked_ms{};
     void render_xbox_saves_page(xbox_saves_page &page);
     xbox_saves_page xbox_saves;
     // Its Game Content tab (xbox_content_page): the library's content and updates and what the disk holds.

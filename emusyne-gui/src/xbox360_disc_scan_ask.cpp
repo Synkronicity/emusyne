@@ -1,14 +1,13 @@
 // A 360 game's first launch: "Would you like to scan the disc for shaders?" The renderer can read a game's disc through
 // for the shader programs on it and compile them before the game starts (xenos_host_renderer::scan_disc): many extra
 // minutes, once, for fewer pauses in play while a shader is compiled. Asked once a game, when the other shader bars are
-// through (preparing_shaders), in the bar's place; the answer is kept by the game's title ID, and the Updates and DLC
-// page changes it.
+// through (preparing_shaders), as the app's other questions are; the answer is kept by the game's title ID, and the
+// Updates and DLC page changes it.
 #include <algorithm>
 #include <cstdio>
 #include <string>
 
 #include "application.h"
-#include "gamepad_input.h"
 #include "helpers/hardware_session.h"
 #include "xbox360_game_content.h"
 #if EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN)
@@ -20,7 +19,6 @@ namespace gc = xbox360_game_content;
 namespace {
 constexpr char yes_key[] = "xbox360_disc_scan_yes"; // the titles whose disc is scanned, "534307E7,…"
 constexpr char no_key[] = "xbox360_disc_scan_no";   // and those whose player said no
-constexpr u64 settle_ms = 400;                      // the press that ended the bar before the question answers nothing
 
 std::string title_text(u32 title) {
     char text[9];
@@ -91,36 +89,20 @@ bool imgui_emusyne_app::x360_disc_scan_holds_start() {
     case x360_disc_scan_answers::no: return decide(false);
     case x360_disc_scan_answers::unasked: break;
     }
-    if (!x360_disc_scan_asking) x360_disc_scan_asking = true, x360_disc_scan_asked_ms = SDL_GetTicks();
-    int answer = -1;
-    const ImGuiViewport *vp = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowBgAlpha(0.95f);
-    if (ImGui::Begin("##discscan", nullptr,
-                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
-                     ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav)) {
-        ImGui::TextUnformatted("Would you like to scan the disc for shaders?");
-        ImGui::TextDisabled("This will take many extra minutes, but may reduce shader stutter.");
-        ImGui::TextDisabled("Updates and DLC in the games list changes this later.");
-        if (ImGui::Button("Yes, scan the disc")) answer = 1;
-        ImGui::SameLine();
-        if (ImGui::Button("No")) answer = 0;
-        // A and B on any controller too: in a Steam Deck's Game Mode there is no pointer.
-        ImGui::SameLine();
-        ImGui::TextDisabled("A: Yes   B: No");
+    // Asked as the app's other questions are (the console form's card, the full interface's window), drawn from here: the frame
+    // ends with the bar's, so nothing else draws it. The answer is kept, and the next frame acts on it above.
+    if (!x360_disc_scan_asking) {
+        x360_disc_scan_asking = true;
+        show_app_notice("Shaders on the disc",
+                        "Would you like to scan the disc for shaders?\n\nThis will take many extra minutes, but may reduce shader "
+                        "stutter.\n\nUpdates and DLC in the games list changes this later.",
+                        {"Yes, scan the disc", "No"}, [this](int chosen) {
+                            x360_disc_scan_asking = false;
+                            if (x360_disc_scan_title) set_x360_disc_scan_answer(x360_disc_scan_title, chosen == 0);
+                        });
     }
-    ImGui::End();
-    if (SDL_GetTicks() - x360_disc_scan_asked_ms >= settle_ms) {
-        for (int p = 0; p < gp::count(); ++p) {
-            if (gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_SOUTH)) answer = 1;
-            if (gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_EAST)) answer = 0;
-        }
-        if (ImGui::IsKeyPressed(ImGuiKey_Y, false) || ImGui::IsKeyPressed(ImGuiKey_Enter, false)) answer = 1;
-        if (ImGui::IsKeyPressed(ImGuiKey_N, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) answer = 0;
-    }
-    if (answer < 0) return true;
-    set_x360_disc_scan_answer(x360_disc_scan_title, answer == 1);
-    return decide(answer == 1);
+    render_app_notice();
+    return true;
 #else
     return false;
 #endif
