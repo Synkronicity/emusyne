@@ -392,7 +392,7 @@ bool describe_content(const package &p, u64 size, std::string_view file_name, co
     out.content_type = p.header.content_type;
     out.title_id = p.header.title_id;
     out.media_id = p.header.media_id;
-    out.display_name = p.header.display_name;
+    out.display_name = p.header.name();
     out.title_name = p.header.title_name;
     out.content_id = p.header.content_id;
     out.size = size;
