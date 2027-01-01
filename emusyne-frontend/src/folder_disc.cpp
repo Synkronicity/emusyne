@@ -245,15 +245,20 @@ std::unique_ptr<disc_image> open_folder_disc(const fs::path &folder, std::string
     return disc;
 }
 
+static bool starts_a_game(const fs::path &file) {
+    const std::string n = capitals(file.filename().string());
+    return n == "DEFAULT.XEX" || n == "DEFAULT.XBE";
+}
+
+fs::path game_program(const fs::path &folder) {
+    std::error_code ec;
+    for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec))
+        if (starts_a_game(it->path()) && it->is_regular_file(ec)) return it->path();
+    return {};
+}
+
 fs::path game_files_folder(const fs::path &picked) {
     std::error_code ec;
-    const auto program = [](const fs::path &p) {
-        const std::string n = capitals(p.filename().string());
-        return n == "DEFAULT.XEX" || n == "DEFAULT.XBE";
-    };
-    if (fs::is_regular_file(picked, ec)) return program(picked) ? picked.parent_path() : fs::path{};
-    if (!fs::is_directory(picked, ec)) return {};
-    for (fs::directory_iterator it(picked, ec), end; !ec && it != end; it.increment(ec))
-        if (program(it->path()) && it->is_regular_file(ec)) return picked;
-    return {};
+    if (fs::is_regular_file(picked, ec)) return starts_a_game(picked) ? picked.parent_path() : fs::path{};
+    return fs::is_directory(picked, ec) && !game_program(picked).empty() ? picked : fs::path{};
 }

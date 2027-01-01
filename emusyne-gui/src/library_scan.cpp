@@ -338,6 +338,7 @@ bool library_scanner::scan(const library_request &request, cached &out) {
     // On Windows a path's string() is in the ANSI code page, and std::filesystem throws for a name with a letter
     // the code page lacks: such a file is left out of the list.
     size_t left_out = 0;
+    const bool games_are_folders = in_family(request, jsm::systems::XBOX) || in_family(request, jsm::systems::XBOX360);
     std::string first_left_out;
     const auto leave_out = [&](const fs::path &path) {
         if (left_out++ == 0) {
@@ -358,6 +359,15 @@ bool library_scanner::scan(const library_request &request, cached &out) {
                     if (it->is_directory(ec)) it.disable_recursion_pending();
                     continue;
                 }
+                // A game's files in a folder are one game: its program stands for them, and none of them is looked at (one game has
+                // 20,137, and each was opened to see whether it is a title in a package). The games folder itself is walked as ever.
+                if (games_are_folders && it->is_directory(ec))
+                    if (const fs::path program = game_program(it->path()); !program.empty()) {
+                        it.disable_recursion_pending();
+                        out.stamps.push_back({it->path().string(), write_time(it->path().string())});
+                        if (seen.insert(program.lexically_normal()).second) files.push_back({program, fi});
+                        continue;
+                    }
                 if (it.depth() >= library_folder_depth - 1) it.disable_recursion_pending();
                 else if (it->is_directory(ec) && !it->is_symlink(ec)) out.stamps.push_back({it->path().string(), write_time(it->path().string())});
                 if (!it->is_regular_file(ec)) continue;

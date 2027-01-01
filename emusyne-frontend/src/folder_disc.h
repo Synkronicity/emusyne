@@ -12,3 +12,5 @@ std::unique_ptr<disc_image> open_folder_disc(const std::filesystem::path &folder
 // The folder of a game's files, by what was picked: the folder itself, or the program in it (default.xex, default.xbe).
 // Empty where it is neither.
 std::filesystem::path game_files_folder(const std::filesystem::path &picked);
+// The program that a folder's game starts with (default.xex, default.xbe, by its name there). Empty where the folder is no game's.
+std::filesystem::path game_program(const std::filesystem::path &folder);
