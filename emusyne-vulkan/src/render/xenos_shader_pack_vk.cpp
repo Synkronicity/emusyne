@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <memory>
+#include <new>
 #include <numeric>
 #include <set>
 #include <string>
@@ -133,19 +135,33 @@ void write_file(const std::string &path, const std::vector<u8> &data) {
     if (ignored) std::remove(partial.c_str());
 }
 
-bool cache_data(VkDevice device, VkPipelineCache cache, std::vector<u8> &data) {
-    data.clear();
+// A cache's bytes behind what `data` holds. Not where there is no memory for them (asked for first in a way that can say no:
+// the cache of the 43,641 pipelines compiled from Mirror's Edge's disc was 1.06 GB, and the program ended at this point).
+bool cache_append(VkDevice device, VkPipelineCache cache, std::vector<u8> &data) {
     if (!cache) return true;
+    const size_t before = data.size();
     VkResult result = VK_INCOMPLETE;
     for (int tries = 0; tries < 3 && result == VK_INCOMPLETE; ++tries) {
         size_t size = 0;
         if (vkGetPipelineCacheData(device, cache, &size, nullptr) != VK_SUCCESS) return false;
-        data.resize(size + size / 8);
-        size = data.size();
-        result = vkGetPipelineCacheData(device, cache, &size, data.data());
-        data.resize(size);
+        const size_t room = before + size + size / 8;
+        if (room > data.capacity()) {
+            if (const std::unique_ptr<u8[]> probe(new (std::nothrow) u8[room]); !probe) {
+                std::fprintf(stderr, "[xenos] no memory for the driver's caches (%.0f MB): not written\n", static_cast<double>(room) / 1e6);
+                return false;
+            }
+            data.reserve(room);
+        }
+        data.resize(room);
+        size = room - before;
+        result = vkGetPipelineCacheData(device, cache, &size, data.data() + before);
+        data.resize(before + size);
     }
     return result == VK_SUCCESS;
+}
+bool cache_data(VkDevice device, VkPipelineCache cache, std::vector<u8> &data) {
+    data.clear();
+    return cache_append(device, cache, data);
 }
 } // namespace
 
@@ -512,6 +528,12 @@ struct xenos_renderer::shader_pack {
         return any ? pick::WAIT : pick::NONE;
     }
     bool shared_cache{}; // every thread's caches[] is the one
+    // How many warm jobs' pipelines go into that one cache; those past it are left to the driver's own, as where each thread
+    // has a cache to itself. AMD's Windows driver keeps some 29 KB for a pipeline there (47 MB for 1,648, 568 MB for the 21,000
+    // of a first start of Rise of the Tomb Raider with its disc's programs), all of it read at every start and written at the
+    // end: Mirror's Edge's disc holds 22,187 programs, 43,641 such pipelines.
+    static constexpr u32 WARM_CACHED_MOST = 16384;
+    std::atomic<u32> warm_cached{};
     std::unordered_set<u64> pending, building;
     // What a draw stands still for this moment (linked_waited): looked for by every thread as it takes its next job, whichever lane it
     // is in and whatever is in front of it there.
@@ -1019,7 +1041,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             moduled = clock_type::now();
             // (A warmed program where each thread's cache is saved, MoltenVK: in none. Metal keeps what it compiled in its own
             // cache; in ours the 17,000 of Rise of the Tomb Raider's disc were 795 MB, over the size the file is dropped at.)
-            p = ps ? renderer.make_pipeline(j.r, vs, ps, j.pass, j.unblended, j.warms && !shared_cache ? VK_NULL_HANDLE : cache_for(which), mixed ? renderer.interp_layout : VK_NULL_HANDLE)
+            p = ps ? renderer.make_pipeline(j.r, vs, ps, j.pass, j.unblended, j.warms && (!shared_cache || warm_cached.fetch_add(1, std::memory_order_relaxed) >= WARM_CACHED_MOST) ? VK_NULL_HANDLE : cache_for(which), mixed ? renderer.interp_layout : VK_NULL_HANDLE)
                    : VK_NULL_HANDLE;
             if (own) vkDestroyShaderModule(renderer.device, ps, nullptr);
             // The driver has compiled the program: a draw's pipeline with it is some ms from now on, in a state with as many targets.
@@ -1134,11 +1156,11 @@ void xenos_renderer::shader_pack::save(VkDevice device, VkPipelineCache worker_c
     for (const VkPipelineCache c : caches)
         if (c != worker_cache && all.size() < MAX_CACHES) all.push_back(c);
     header.caches = static_cast<u32>(all.size());
-    std::vector<u8> out(sizeof header), part;
+    std::vector<u8> out(sizeof header);
     for (size_t i = 0; i < all.size(); ++i) {
-        if (!cache_data(device, all[i], part)) return;
-        header.bytes[i] = part.size();
-        out.insert(out.end(), part.begin(), part.end());
+        const size_t before = out.size();
+        if (!cache_append(device, all[i], out)) return;
+        header.bytes[i] = out.size() - before;
     }
     std::memcpy(out.data(), &header, sizeof header);
     if (out.size() != caches_bytes) { // (a cache only grows)
@@ -2472,6 +2494,18 @@ void xenos_renderer::warm_ahead() {
             second.color[0] = gamma;
             queued(second);
         }
+        // And one that writes several targets for every smaller number of them too: games draw such programs into fewer than they
+        // write, and the pixel code is compiled anew for the number of targets. (Far Cry 3's first start with its disc's 5,893
+        // programs compiled before it: 820 write four targets, and of the 98 pipelines that took 50 ms and more at its first
+        // scene's draws, 13.9 s of the compile threads, 80 were such programs drawn into three targets, 12.3 s, and 3 into one.)
+        if (!placed && !like)
+            for (u32 targets = outputs - 1; targets; --targets) {
+                if (r.color[targets] == 0) continue;
+                recipe fewer = r;
+                for (u32 i = targets; i < 4; ++i) fewer.color[i] = 0;
+                if (fewer.mask != 0xffff) fewer.mask = (1u << 4 * targets) - 1;
+                queued(fewer);
+            }
     }
     for (const recipe &s : bare) {
         formats color{};
