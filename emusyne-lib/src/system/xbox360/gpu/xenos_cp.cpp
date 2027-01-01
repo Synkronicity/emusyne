@@ -314,9 +314,21 @@ bool core::write_register(u32 index, u32 value, char *why, size_t why_size) {
     if (constants_coming && index - 0x4000u < 0x800u) constant_written(index - 0x4000u);
     if (!written_reported[index]) {
         written_reported[index] = true;
-        report_unmodelled("xenos CP", "a register written by a packet: kept in the register file (by index)", index);
+        if (first_writes.count && index != first_writes.first + first_writes.count) report_first_writes();
+        if (!first_writes.count) first_writes.first = index;
+        ++first_writes.count;
+        if (!first_writes.open) report_first_writes();
     }
     return true;
+}
+
+// The run of registers written for the first time, as one report: the first's index, and from bit 16 how many follow it
+// (as a type-0 packet's header has them).
+void core::report_first_writes() {
+    if (!first_writes.count) return;
+    report_unmodelled("xenos CP", "registers written by a packet for the first time: kept in the register file (the first's index; from bit 16, how many follow it)",
+                      first_writes.first | u64{first_writes.count - 1} << 16);
+    first_writes.count = 0;
 }
 
 #include "xenos_cp/batches.inc" // the batch being recorded and its hand-over; the waits for the renderer, by reason; queries waited for
@@ -389,11 +401,15 @@ bool core::write_registers(stream &s, u32 index, u32 count, char *why, size_t wh
         if (from) written_run[index] = static_cast<u16>(count);
     }
     if (!from) {
-        for (u32 n = 0; n < count; ++n) {
+        first_writes.open = true;
+        bool ok = true;
+        for (u32 n = 0; n < count && ok; ++n) {
             u32 v = 0;
-            if (!read(s, v, why, why_size) || !write_register(index + n, v, why, why_size)) return false;
+            ok = read(s, v, why, why_size) && write_register(index + n, v, why, why_size);
         }
-        return true;
+        first_writes.open = false;
+        report_first_writes();
+        return ok;
     }
     u32 *const to = file.data() + index;
     const auto take = [&]<u32 SWAP>() {
