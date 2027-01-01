@@ -532,6 +532,10 @@ struct xenos_renderer::shader_pack {
     size_t whole_opening{};    // the same of the whole pipelines, with fast_linking
     size_t general_opening{};  // and of the halves of general variants (stands_in)
     size_t exports_opening{};  // and of the memory exports' (EXPORT): waited for in either order, nothing stands in for one
+    // And of the halves of programs found while a frontend held the machine (the disc's, with open states: build_open_ahead,
+    // build_forms_ahead): built behind the progress bar, as the whole pipelines' are (warm_ahead). And those built so.
+    size_t found_opening{};
+    u64 found_built{};
     u64 halves_built{}, halves_failed{}, half_ns{};
     u64 exports_built{}, export_ns{}; // the memory exports' (EXPORT)
     std::unordered_map<u64, VkShaderModule> modules; // the threads'
@@ -611,7 +615,7 @@ struct xenos_renderer::shader_pack {
     // One of the jobs queued as the pack opened is done with, built or not (the interpreter's states have a count of their own).
     void opened_one(const job &j) {
         if (!j.opening || j.interp) return;
-        size_t &left = j.which == WHOLE ? whole_opening : j.which == EXPORT ? exports_opening : j.general ? general_opening : halves_opening;
+        size_t &left = j.found || j.form ? found_opening : j.which == WHOLE ? whole_opening : j.which == EXPORT ? exports_opening : j.general ? general_opening : halves_opening;
         if (left) --left;
     }
     // A recipe's own half that no draw has asked for.
@@ -984,6 +988,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             building.erase(j.key);
             halves[j.key] = p;
             ++(p ? halves_built : halves_failed);
+            if (p && j.opening && (j.found || j.form)) ++found_built;
             if (p) fresh(end - start);
             half_ns += nanoseconds(end - start);
             // (XBOX360_PIPELINE_TIMES=1)
@@ -1012,7 +1017,9 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
                                             : module_for(renderer, j.r.vs, 0, xenos_shader_generator::NO_PARAM_GEN, (j.r.prim == 8 ? VERTEX_RECTANGLES : 0) | (j.r.depth_export & GUARDS_KNOWN), {}, j.r.vs_guards),
                                  ps = vs ? module_for(renderer, j.r.ps, j.r.interpolators, j.r.param_gen, j.r.depth_export, j.r.fetches, j.r.ps_guards, j.warms ? &own : nullptr) : VK_NULL_HANDLE;
             moduled = clock_type::now();
-            p = ps ? renderer.make_pipeline(j.r, vs, ps, j.pass, j.unblended, cache_for(which), mixed ? renderer.interp_layout : VK_NULL_HANDLE)
+            // (A warmed program where each thread's cache is saved, MoltenVK: in none. Metal keeps what it compiled in its own
+            // cache; in ours the 17,000 of Rise of the Tomb Raider's disc were 795 MB, over the size the file is dropped at.)
+            p = ps ? renderer.make_pipeline(j.r, vs, ps, j.pass, j.unblended, j.warms && !shared_cache ? VK_NULL_HANDLE : cache_for(which), mixed ? renderer.interp_layout : VK_NULL_HANDLE)
                    : VK_NULL_HANDLE;
             if (own) vkDestroyShaderModule(renderer.device, ps, nullptr);
             // The driver has compiled the program: a draw's pipeline with it is some ms from now on, in a state with as many targets.
@@ -1114,8 +1121,8 @@ void xenos_renderer::shader_pack::save(VkDevice device, VkPipelineCache worker_c
         if (dirty && !path.empty()) data = contents();
         dirty = false;
         if (caches_too) unsaved = waited = false;
-        mark.stamp = stamp, mark.programs = std::max(disc_programs_before, warmed);
-        mark.bytes = disc_marked ? disc_marked : warming ? 0 : disc_read_bytes;
+        mark.stamp = stamp, mark.programs = std::max(disc_programs_before, warmed + found_built);
+        mark.bytes = disc_marked ? disc_marked : warming || found_opening ? 0 : disc_read_bytes;
         marks = caches_too && (mark.bytes != disc_written_bytes || mark.programs != disc_written_programs);
     }
     if (!data.empty()) write_file(path, data);
@@ -1275,7 +1282,9 @@ void xenos_renderer::open_pack() {
             cache_good = false;
         }
     }
-    if (cache_good) p.disc_marked = p.disc_written_bytes = mark.bytes, p.disc_programs_before = p.disc_written_programs = mark.programs;
+    // (Where the driver keeps what it compiled in a cache of its own, Metal, the mark stands without the file: it was dropped
+    // for its size at every start, and the disc read again each time. The mark has the translator's stamp itself.)
+    if (cache_good || own_caches) p.disc_marked = p.disc_written_bytes = mark.bytes, p.disc_programs_before = p.disc_written_programs = mark.programs;
     const size_t cached_bytes = cached.size();
     if (cache_good) p.caches_bytes = cached_bytes;
     struct span {
@@ -1741,7 +1750,8 @@ xenos_shader_progress xenos_renderer::shader_progress() const {
         return {false, disc_bytes.load(std::memory_order_relaxed), disc_size.load(std::memory_order_relaxed), pack->interp_waiting != 0, true};
     // With fast_linking the halves alone would do to draw with, but a game then shares the processor with the whole ones' building
     // and draws with linked pipelines meanwhile: Rise of the Tomb Raider on a Steam Deck after an update, 25 pictures a second for 29.
-    const size_t left = std::min(pack->opened_with, fast_linking ? pack->interp_waiting + pack->exports_opening + pack->general_opening + (fast_linking == 1 ? pack->whole_opening : pack->halves_opening)
+    const size_t left = std::min(pack->opened_with, fast_linking ? pack->interp_waiting + pack->exports_opening + pack->general_opening + (fast_linking == 1 ? pack->whole_opening : pack->halves_opening) +
+                                                                     std::min(pack->found_opening, pack->pending.size() + pack->building.size())
                                                                  : pack->pending.size() + pack->building.size());
     return {false, pack->opened_with - left, pack->opened_with, pack->interp_waiting != 0};
 }
@@ -2073,7 +2083,7 @@ void xenos_renderer::wait_disc() {
                      static_cast<unsigned long long>(p.disc_programs_before), waited);
     else
         std::fprintf(stderr, "[xenos] the game's disc read and what it holds built %.1f s after the wait began, before the machine starts: %llu programs on it, %llu compiled\n",
-                     waited, static_cast<unsigned long long>(disc_found), static_cast<unsigned long long>(p.warmed));
+                     waited, static_cast<unsigned long long>(disc_found), static_cast<unsigned long long>(p.warmed + p.found_built));
 }
 
 void xenos_renderer::note_form(const X::shader &vs) {
@@ -2105,10 +2115,14 @@ bool xenos_renderer::build_forms_ahead() {
     shader_pack &p = *pack;
     size_t free = 0;
     bool left = false; // (the rest with a later batch)
+    // A frontend holds the machine (the disc's programs, behind the progress bar): all there are, counted for the bar, as
+    // warm_ahead's. Else FORMS_WAITING at a time.
+    bool waits = false;
     {
         const std::lock_guard held(p.lock);
         if (p.queues.empty()) return false;
-        free = FORMS_WAITING - std::min(FORMS_WAITING, p.forms_waiting);
+        waits = p.hurry;
+        free = waits ? ~size_t{0} : FORMS_WAITING - std::min(FORMS_WAITING, p.forms_waiting);
     }
     std::vector<std::shared_ptr<X::shader>> some;
     {
@@ -2138,6 +2152,7 @@ bool xenos_renderer::build_forms_ahead() {
         p.ahead_shaders.try_emplace(r.vs, shader_pack::packed_shader{false, (*vs)->words});
         shader_pack::job j{r, key, pass, unblended, false, false, false, true, VERTEX_HALF};
         j.likely = j.form = true;
+        if (waits) j.opening = true, ++p.found_opening, ++p.opened_with;
         ++p.forms_waiting;
         auto &queue = p.queue_of(key, false);
         queue.insert(std::find_if(queue.begin(), queue.end(), [](const shader_pack::job &other) { return other.found || other.form || (other.spare && other.which == WHOLE); }), j);
@@ -2191,7 +2206,15 @@ void xenos_renderer::build_open_ahead() {
         if (no_pixel_stage && !r.mode) ask(open_of(r), PIXEL_HALF);
     }
     std::array<u64, 3> by_turn{};
-    for (u32 looked = 0; !open_wishes.empty() && looked < 8 * FOUND_WAITING; ++looked) {
+    // A frontend holds the machine (the disc's programs, behind the progress bar): every wish there is, counted for the bar,
+    // as warm_ahead's: what is left to the spare threads is built in the middle of play, where the player sees it. Else
+    // FOUND_WAITING at a time.
+    bool waits = false;
+    {
+        const std::lock_guard held(p.lock);
+        waits = p.hurry;
+    }
+    for (u32 looked = 0; !open_wishes.empty() && (waits || looked < 8 * FOUND_WAITING); ++looked) {
         const open_wish &wish = open_wishes.front();
         recipe r{};
         r.ps = wish.program.ps->hash, r.interpolators = wish.program.interpolators, r.param_gen = wish.program.param_gen;
@@ -2208,7 +2231,7 @@ void xenos_renderer::build_open_ahead() {
             // (The long ones all, however many wait: in front of every other found.)
             const bool first = wish.is_long() && wish.when == LIKELIEST;
             const u64 rank = wish.program.pass | (first ? 1ull << 63 : 0);
-            if (p.queues.empty() || (!first && (wish.program.pass == p.found_scan ? p.found_newest : p.found_waiting) >= FOUND_WAITING)) break;
+            if (p.queues.empty() || (!waits && !first && (wish.program.pass == p.found_scan ? p.found_newest : p.found_waiting) >= FOUND_WAITING)) break;
             if (p.halves.try_emplace(key).second) {
                 p.pending.insert(key);
                 // (Its words where a draw that asks for the half looks for them: pack_half. Not in the pack's file, no draw had it.)
@@ -2216,8 +2239,9 @@ void xenos_renderer::build_open_ahead() {
                 // Behind what draws wait for, in front of those an earlier pass found and of the whole pipelines built behind the game.
                 auto &queue = p.queue_of(key, false);
                 queue.insert(std::find_if(queue.begin(), queue.end(), [&](const shader_pack::job &j) { return (wish.when == LIKELIEST && j.found && j.scan < rank) || (j.spare && j.which == WHOLE); }),
-                             {r, key, pass, unblended, false, false, false, true, PIXEL_HALF, false, true, rank, wish.when == LIKELIEST});
+                             {r, key, pass, unblended, false, false, waits, true, PIXEL_HALF, false, true, rank, wish.when == LIKELIEST});
                 ++p.found_waiting, ++queued, ++by_turn[wish.when];
+                if (waits) ++p.found_opening, ++p.opened_with;
                 p.found_newest += rank == p.found_scan;
             }
         }
@@ -2855,6 +2879,7 @@ VkPipeline xenos_renderer::pack_half(const recipe &r, part which, VkRenderPass p
             shader_pack::job j = *it;
             j.ahead = true;
             if (j.spare) j.spare = false;
+            if (j.found || j.form) p.opened_one(j), j.opening = false; // (a draw's now: not one the progress bar counts)
             p.found_left(j);
             j.found = j.form = false;
             queue.erase(it);
