@@ -115,6 +115,10 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                 }
             }
         }
+        if (const u32 plain = texture_plain_format(c[1] & 0x3f); plain != (c[1] & 0x3f)) [[unlikely]] {
+            report_unmodelled("xenos draw", "a texture in a format with another's texels (8_A, 8_B, 8:8:8:8_A): read as 8 or 8:8:8:8 (inferred)", c[1] & 0x3f);
+            c[1] = (c[1] & ~0x3fu) | plain;
+        }
         // XBOX360_KNOWN_PICTURES=0 (a test switch): each asked anew.
         static const bool known_pictures = !(test_env("XBOX360_KNOWN_PICTURES") && test_env("XBOX360_KNOWN_PICTURES")[0] == '0');
         pictured_texture *const picture = known_pictures && unsettled_list && !texture_census_now.load(std::memory_order_relaxed) ? &pictured_at(c, t.dimension) : nullptr;

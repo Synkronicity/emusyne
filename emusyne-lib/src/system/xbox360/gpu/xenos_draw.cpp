@@ -189,6 +189,7 @@ bool target_known(const render_command &c, char *why, size_t why_size) {
 } // namespace
 
 #include "xenos_draw/resolve.inc" // a resolve: its source, destination and clears
+#include "xenos_draw/shapes.inc" // shapes the host has not, as those it has
 
 namespace {
 long extent_draw = 0;
@@ -242,9 +243,11 @@ bool capture_draw(const u8 *ram, u64 ram_size, render_command &out, bool &record
     }
     const u32 prim = out.initiator & 0x3f;
     if ((prim < 1 || prim > 6) && prim != 8 && prim != 13)
-        return fail(why, why_size, "a primitive type other than lists, strips, fans, rectangles and quads", out.initiator);
-    if (prim == 13 && (out.initiator >> 16) % 4) return fail(why, why_size, "a quad list of a partial quad", out.initiator);
-    if (prim == 8 && (out.initiator >> 16) % 3) return fail(why, why_size, "a rectangle list of a partial rectangle", out.initiator);
+        return fail(why, why_size, "a primitive type other than points, lines, triangles, rectangles, quads and polygons", out.initiator);
+    if (!(out.initiator >> 16)) { // (plain_shape: not one whole quad or rectangle)
+        recorded = false;
+        return true;
+    }
     if (!target_known(out, why, why_size)) return false;
     {
         const part_timer timed{out.capture_parts[0]};
@@ -408,6 +411,12 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
     note_unkept();
     held_textures = textures;
     if (textures) textures->added.clear(), textures->buffers_added.clear();
+    if (const u32 mode = file[CTX::RB_MODECONTROL] & 7; mode == MODE_COLOR_DEPTH || mode == MODE_DEPTH)
+        if (const u32 plain = plain_shape(initiator); plain != initiator) [[unlikely]] {
+            report_unmodelled("xenos draw", "a quad strip or polygon drawn as a triangle strip or fan, or a list's last quad or rectangle without all "
+                                            "its corners not drawn (inferred), by initiator", initiator);
+            initiator = plain;
+        }
     out.initiator = initiator;
     out.take_context(file);
     // An index buffer's key's seed: its bytes, and how they are read.
@@ -579,7 +588,6 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
         if (source == SOURCE_DMA) {
             // Indices from memory (Xenia's reading of VGT_DMA_BASE and VGT_DMA_SIZE): the count
             // the initiator gives, at 16 or 32 bits (bit 11), swapped by VGT_DMA_SIZE's bits 30-31.
-            if ((initiator & 0x3f) == 8) return fail(why, why_size, "an indexed rectangle list", initiator);
             out.index_32 = (initiator >> 11) & 1;
             out.index_endian = dma_size >> 30;
             const u32 bytes = (initiator >> 16) * (out.index_32 ? 4u : 2u);
@@ -592,11 +600,25 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
             }
             const part_timer timed{out.capture_parts[2]};
             const u32 at = dma_base & ~(out.index_32 ? 3u : 1u);
+            // An indexed rectangle list whose indices count up by one: the same corners without them (xenos.vert finds a rectangle's
+            // by its number, and so has no way to take any three).
+            if ((initiator & 0x3f) == 8) [[unlikely]] {
+                if (u64{at} + bytes > ram_size) return fail(why, why_size, "a rectangle list's indices outside RAM", at);
+                const std::span<const u8> in(ram + at, bytes);
+                const u32 first = index_at(in, 0, out.index_32, out.index_endian);
+                for (u32 i = 1; i < initiator >> 16; ++i)
+                    if (index_at(in, i, out.index_32, out.index_endian) != first + i) return fail(why, why_size, "an indexed rectangle list, its indices not in order", initiator);
+                report_unmodelled("xenos draw", "an indexed rectangle list, its indices in order: drawn without them");
+                note_read(at, bytes);
+                out.reg_of(CTX::VGT_INDX_OFFSET) += first;
+                out.initiator = (initiator & ~0xc0u) | SOURCE_AUTO_INDEX << 6;
+                return capture_draw(ram, ram_size, out, recorded, why, why_size);
+            }
             // Kept by the renderer as vertex buffers are (texture_index's held_buffers): copied only where it lacks
             // them, from their second sight. Not a quad list's (the renderer makes its triangles' indices of them).
             // XBOX360_KEEP_INDICES=0: copied for every draw, as before 2026-12-19.
             static const bool keep_indices = !(test_env("XBOX360_KEEP_INDICES") && test_env("XBOX360_KEEP_INDICES")[0] == '0');
-            if (texture_index *idx = held_textures; keep_indices && idx && bytes && (initiator & 0x3f) != 13 && u64{at} + bytes <= ram_size) {
+            if (texture_index *idx = held_textures; keep_indices && idx && bytes && (initiator & 0x3f) != 13 && (initiator & 0x3f) != 12 && u64{at} + bytes <= ram_size) {
                 texture_index::recent_key *region = nullptr;
                 const u64 key = kept_region_key(*idx, idx->buffer_run, ram, ram_size, at, bytes, index_seed(bytes), "an index buffer",
                                                 idx->buffers_kept, idx->buffers_hashed, &region);
@@ -615,6 +637,10 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
                 }
             } else if (!copy_memory(ram, ram_size, at, bytes, out, out.indices, "an index buffer", why, why_size))
                 return false;
+        }
+        if ((initiator & 0x3f) == 12) [[unlikely]] {
+            report_unmodelled("xenos draw", "a line loop: a line strip that ends where it began");
+            if (!close_line_loop(out, why, why_size)) return false;
         }
         const part_timer timed{out.capture_parts[6]};
         return capture_draw(ram, ram_size, out, recorded, why, why_size);

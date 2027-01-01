@@ -357,6 +357,12 @@ void volume_slices() {
 } // namespace
 
 int main() {
+    {
+        namespace X = XBOX360::XENOS;
+        bool same = true;
+        for (u32 f = 0; f < 64; ++f) same &= X::texture_plain_format(f) == (f == 8 || f == 9 ? 2u : f == 14 ? 6u : f);
+        check(same, "formats that are another's by another name");
+    }
     for (u32 endian = 0; endian < 4; ++endian) dxt1_four_colours(endian);
     texels_and_the_rest();
     blocks_untiled();
