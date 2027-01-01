@@ -68,6 +68,7 @@ struct core {
     // The video cable the AV pack query (0Fh) reports: the machine's set-up (core::console_options'
     // video output), 0x0C component HD by default; XBOX360_AVPACK (hex) overrides it.
     u8 av_pack{0x0c};
+    u8 ir_address{}; // the infrared receiver's, the remote control's channel (16h, 95h)
     // A reboot asked for (82h with byte 1 04): taken by the machine between frames (core::reboot in
     // xbox360.cpp), cleared by the power-on it makes. Written on a CPU thread, read on the frontend's.
     std::atomic<bool> reboot_asked{};

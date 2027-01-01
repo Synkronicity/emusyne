@@ -283,6 +283,20 @@ bool core::handle(const message &m, char *why, size_t why_size) {
                                                       : "SMC 82h %02x: a power request other than reboot (04) and off (01)",
                           m[1]);
             return false;
+        case 0x16: {
+            // The address the infrared receiver listens to, the remote control's channel (libxenon's and Free60's lists of
+            // commands name 16h so, and 95h the one that sets it; the reply's layout inferred: its first byte). The 17559
+            // dashboard asks as its console settings reach "Remote Control": a player's machine stopped there, 2027-01-01.
+            message reply{0x16, ir_address};
+            report_unmodelled("xbox360 SMC", "the remote control's address (16h): the one last set (95h), 0 at first (no source for a console's own)", ir_address);
+            print_message("->", reply);
+            queue_reply(reply);
+            return true;
+        }
+        case 0x95:
+            ir_address = m[1];
+            report_unmodelled("xbox360 SMC", "the remote control's address set (95h): kept, no receiver modelled", m[1]);
+            return true;
         case 0x1e: {
             // Sent by the 17559 XAM (0x816B6B2C) after 12h where that reply's byte 1 high nibble is
             // 4 or more (or 2 or 3 with a high enough bytes 2-3). It reads reply bytes 1-4 as a word:
@@ -342,8 +356,17 @@ bool core::handle(const message &m, char *why, size_t why_size) {
             return true;
         }
         default:
-            std::snprintf(why, why_size, "SMC command %02xh: no documented reply is modelled", m[0]);
-            return false;
+            // None of these stops the machine (to 2027-01-01 each did, a player's game with it). A question (below 80h: every one
+            // known is) is answered by its own number and zeros, as 1Eh is, so that whoever asked does not wait for ever; what
+            // is set (80h and up) has no reply.
+            report_unmodelled("xbox360 SMC", "a command with no documented reply: a question (below 80h) answered by its number and zeros, "
+                                             "another dropped, by command", m[0]);
+            if (m[0] < 0x80) {
+                message reply{m[0]};
+                print_message("->", reply);
+                queue_reply(reply);
+            }
+            return true;
     }
 }
 
