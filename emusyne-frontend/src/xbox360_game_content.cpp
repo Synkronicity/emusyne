@@ -23,6 +23,7 @@ extern char **environ;
 #include "game_content.h"
 #include "qcow2_host.h"
 #include "xbox360_game_content.h"
+#include "zip_entry.h"
 #if EMUSYNE_HAS_CORE(xbox360)
 #include "system/xbox360/xbox360_hdd.h"
 #endif
@@ -413,12 +414,64 @@ std::unique_ptr<opened_drive> open_drive_for_titles(const std::string &path, boo
     return with_data(std::move(drive), error);
 }
 
+namespace {
+// A title's package where it lies: a file of its own, or a file in a zip, whatever folders it has there. Of several titles in
+// one zip the first.
+struct title_source {
+    host_file own;
+    zip_entry::file packed;
+    bool zipped{};
+    std::string name; // the package's own
+    u64 bytes{};
+    std::vector<u8> head;
+    xbox360_content::package_header header;
+
+    bool open(const std::string &path) {
+        const fs::path file(path);
+        std::string ext = file.extension().string();
+        for (char &c : ext) c = static_cast<char>(std::tolower(static_cast<u8>(c)));
+        zipped = ext == ".zip";
+        if (!zipped) {
+            std::error_code ec;
+            name = file.filename().string();
+            bytes = fs::file_size(file, ec);
+            return !ec && could_be(bytes) && own.open(file) && is_title();
+        }
+        std::vector<zip_entry::listed> files;
+        if (!zip_entry::list(path, files)) return false;
+        for (const zip_entry::listed &f : files) {
+            if (!could_be(f.bytes) || !packed.open(path, f.index)) continue;
+            name = f.path.substr(f.path.rfind('/') + 1);
+            bytes = f.bytes;
+            if (is_title()) return true;
+        }
+        return false;
+    }
+    xbox360_content::reader reader() {
+        if (!zipped) return own.reader();
+        return [this](u64 offset, std::span<u8> out) { return packed.read(offset, out); };
+    }
+
+private:
+    // (Whole 4 KiB blocks: told before anything is read, so that a scan of a large folder opens few files.)
+    static bool could_be(u64 size) { return size % 0x1000 == 0 && size >= 0xC000; }
+    bool is_title() {
+        head.assign(xbox360_content::PACKAGE_HEADER_BYTES, 0);
+        const xbox360_content::reader read = reader();
+        std::string why;
+        return read(0, {head.data(), 4}) &&
+               (!std::memcmp(head.data(), "LIVE", 4) || !std::memcmp(head.data(), "PIRS", 4) || !std::memcmp(head.data(), "CON ", 4)) &&
+               read(0, head) && xbox360_content::read_package_header(head, header, why) && xbox360_content::is_title_type(header.content_type);
+    }
+};
+} // namespace
+
 xbox360_content::install_result install_title_package(opened_drive &drive, const std::string &drive_path, const std::string &package_path,
                                                       const xbox360_content::install_progress &tell,
                                                       xbox360_content::installed_title &out, std::string &error) {
-    host_file f;
+    title_source f;
     if (!f.open(package_path)) {
-        error = "its file could not be read";
+        error = "its file could not be read, or is no arcade game or demo";
         return xbox360_content::install_result::failed;
     }
     // The image's file grows by what is copied into it, and the computer needs some room besides.
@@ -431,41 +484,32 @@ xbox360_content::install_result install_title_package(opened_drive &drive, const
             return xbox360_content::install_result::failed;
         }
     }
-    return xbox360_content::install_title(drive.data, f.reader(), f.bytes, fs::path(package_path).filename().string(), now_stamps(), tell, out, error);
+    return xbox360_content::install_title(drive.data, f.reader(), f.bytes, f.name, now_stamps(), tell, out, error);
 }
 
 bool read_title_package(const std::string &path, title_package &out) {
-    std::error_code ec;
-    const u64 size = fs::file_size(path, ec);
-    if (ec || size % 0x1000 || size < 0xC000) return false;
-    host_file f;
-    std::vector<u8> head(xbox360_content::PACKAGE_HEADER_BYTES);
-    xbox360_content::package_header header;
-    std::string why;
-    if (!f.open(path) || !f.reader()(0, {head.data(), 4}) ||
-        (std::memcmp(head.data(), "LIVE", 4) && std::memcmp(head.data(), "PIRS", 4) && std::memcmp(head.data(), "CON ", 4)) ||
-        !f.reader()(0, head) || !xbox360_content::read_package_header(head, header, why) ||
-        !xbox360_content::is_title_type(header.content_type))
-        return false;
-    out = {header.title_id, header.content_type, header.display_name.empty() ? header.title_name : header.display_name,
-           header.magic == "CON ", header.licenses};
+    title_source f;
+    if (!f.open(path)) return false;
+    const xbox360_content::package_header &h = f.header;
+    out = {h.title_id, h.content_type, h.display_name.empty() ? h.title_name : h.display_name, h.magic == "CON ", h.licenses, f.name, f.bytes};
     return true;
 }
 
 bool add_title_package(multi_file_set &files, const std::string &path) {
-    if (title_package title; !read_title_package(path, title)) return false;
+    title_source f;
+    if (!f.open(path)) return false;
     const fs::path file(path);
     const std::string folder = file.parent_path().empty() ? std::string(".") : file.parent_path().string();
     files.clear();
-    files.add_reference(file.filename().string().c_str(), folder.c_str());
-    return files.files.size() == 1 && files.files.front().reference_only;
+    if (f.zipped) files.add_from_buf(f.name.c_str(), folder.c_str(), f.head.data(), f.head.size());
+    else files.add_reference(f.name.c_str(), folder.c_str());
+    return files.files.size() == 1 && files.files.front().reference_only != f.zipped;
 }
 
 bool disc_title(const std::string &path, xbox360_content::execution &out, std::string &error) {
-    if (title_package title; read_title_package(path, title)) {
-        host_file f;
+    if (title_source f; f.open(path)) {
         xbox360_content::package p;
-        if (!f.open(path) || !p.open(f.reader(), f.bytes, error)) return false;
+        if (!p.open(f.reader(), f.bytes, error)) return false;
         const xbox360_content::package_file *const xex = p.find("default.xex");
         if (!xex) return fail(error, "the package has no default.xex");
         std::vector<u8> head;

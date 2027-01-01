@@ -18,6 +18,8 @@
 #include "helpers/fatx/xbox360_content.h"
 #include "helpers/sha1.h"
 #include "launch_extension.h"
+#include "miniz.h"
+#include "zip_entry.h"
 #include "library_scan.h"
 #include "qcow2_host.h"
 #include "helpers/hardware_catalog.h"
@@ -263,6 +265,81 @@ void before_a_start(const fs::path &dir) {
     check(!gc::add_to_library((dir / "library").string(), make_package({}), "x", item, error) && error.find("games folder") != std::string::npos, "no title in the library");
 }
 
+void zip_up(const fs::path &to, const std::vector<std::pair<std::string, std::vector<u8>>> &files, mz_uint level) {
+    mz_zip_archive zip{};
+    bool ok = mz_zip_writer_init_heap(&zip, 0, 0);
+    for (const auto &[name, bytes] : files) ok = ok && mz_zip_writer_add_mem(&zip, name.c_str(), bytes.data(), bytes.size(), level);
+    void *made = nullptr;
+    size_t size = 0;
+    ok = ok && mz_zip_writer_finalize_heap_archive(&zip, &made, &size);
+    if (ok) ok = write(to, std::vector<u8>(static_cast<u8 *>(made), static_cast<u8 *>(made) + size));
+    mz_free(made);
+    mz_zip_writer_end(&zip);
+    check(ok, to.filename().string() + " made");
+}
+
+// A package in a zip, its folders and all, is the same title as the file: told, described and installed from where it lies.
+void in_a_zip(const fs::path &dir) {
+    fs::create_directories(dir);
+    std::vector<u8> game = make_package({.name = "Zipped", .licenses = {{ANYONE, 1}}, .blocks = 6000}); // 24 MB: several of the reader's kept states
+    const std::vector<u8> notes(0xC000, 'x'), update = make_package({.type = CT_title_update});
+    const std::string inside = "My Game/58410000/000D0000/0123456789ABCDEF";
+    const fs::path plain = dir / "0123456789ABCDEF", packed = dir / "packed.zip", stored = dir / "stored.ZIP", none = dir / "none.zip";
+    write(plain, game);
+    zip_up(packed, {{"notes.txt", notes}, {"My Game/update", update}, {inside, game}}, MZ_BEST_SPEED);
+    zip_up(stored, {{inside, game}}, MZ_NO_COMPRESSION);
+    zip_up(none, {{"notes.txt", notes}, {"update", update}}, MZ_BEST_SPEED);
+    write(dir / "broken.zip", notes);
+    gc::title_package t;
+    for (const fs::path &zip : {packed, stored}) {
+        const std::string name = zip.filename().string();
+        check(gc::read_title_package(zip.string(), t) && t.name == "Zipped" && t.file_name == "0123456789ABCDEF" && t.bytes == game.size(), name + " told");
+        check(launch_extension(zip) == TITLE_EXTENSION, name + " taken by the slot");
+        execution x;
+        std::string error;
+        check(gc::disc_title(zip.string(), x, error) && x.media_id == 0x11223344, name + ", its executable: " + error);
+        multi_file_set media;
+        check(gc::add_title_package(media, zip.string()) && !media.files[0].reference_only && media.files[0].buf.size == PACKAGE_HEADER_BYTES &&
+                  std::string(media.files[0].name) == "0123456789ABCDEF" && !std::memcmp(media.files[0].buf.ptr, game.data(), PACKAGE_HEADER_BYTES),
+              name + ", the slot's media: the header");
+        // Read anywhere, forwards and back.
+        std::vector<zip_entry::listed> files;
+        zip_entry::file f;
+        check(zip_entry::list(zip.string(), files) && files.back().path == inside && f.open(zip.string(), files.back().index) && f.size() == game.size(), name + " opened");
+        u64 seed = 1;
+        bool same = true;
+        for (int i = 0; i < 400 && same; ++i) {
+            seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+            const u64 at = (seed >> 20) % game.size(), n = std::min<u64>(game.size() - at, (seed >> 8) % (i % 8 ? 9000 : 200000));
+            std::vector<u8> out(static_cast<size_t>(n));
+            same = f.read(at, out) && !std::memcmp(out.data(), game.data() + at, out.size());
+        }
+        u8 one[2];
+        check(same, name + ", read anywhere");
+        check(f.read(game.size() - 1, {one, 1}) && one[0] == game.back() && !f.read(game.size() - 1, {one, 2}), name + ", to its end and not past it");
+    }
+    for (const fs::path &zip : {none, dir / "broken.zip"})
+        check(!gc::read_title_package(zip.string(), t) && launch_extension(zip) == ".zip", zip.filename().string() + " is no title");
+#if EMUSYNE_HAS_CORE(xbox360)
+    const std::string image = (dir / "Xbox360.qcow2").string();
+    std::string error;
+    check(gc::create_drive(image, 39070080ull * 512, error), "a drive made: " + error);
+    const auto install = [&](const fs::path &from) {
+        installed_title out;
+        const auto drive = gc::open_drive_for_titles(image, true, error);
+        if (!drive) return install_result::failed;
+        const install_result r = gc::install_title_package(*drive, image, from.string(), {}, out, error);
+        std::vector<u8> is;
+        check(drive->data.read(out.content.path, is) && is == game, from.filename().string() + " on the drive, its bytes as they were");
+        std::string why;
+        check(gc::close_drive(*drive, why), "the drive closed: " + why);
+        return r;
+    };
+    check(install(packed) == install_result::installed, "installed from a zip: " + error);
+    check(install(stored) == install_result::there_already && install(plain) == install_result::there_already, "the same game from elsewhere is there already");
+#endif
+}
+
 // A player's drive: one made here, games put on it piece by piece, a copy called off or without room, one taken off; the volume
 // sound after each, and the image's file no larger for what is not on it.
 void a_players_drive(const fs::path &dir) {
@@ -383,6 +460,9 @@ void in_the_games_list(const fs::path &dir) {
     const fs::path games = dir / "list";
     write(games / "4B4B4B4B4B4B", make_package({.name = "Zebra Arcade", .licenses = {{ANYONE, 1}}}));
     write(games / "sub" / "Mr. Dot", make_package({.type = CT_demo, .name = "Apple Demo", .licenses = {{ANYONE, 0}}}));
+    write(games / "xbla" / "Night Game" / "58410000" / "000D0000" / "0123", make_package({.name = "Night Game", .licenses = {{ANYONE, 1}}}));
+    zip_up(games / "Packed.zip", {{"Packed/58410001/000D0000/4567", make_package({.title = 0x58410001, .name = "Packed Game"})}}, MZ_BEST_SPEED);
+    zip_up(games / "other.zip", {{"readme", {'h', 'i'}}}, MZ_BEST_SPEED);
     write(games / "update", make_package({.type = CT_title_update}));
     write(games / "readme", {'h', 'i'});
     write(games / "Middle.iso", std::vector<u8>(4096));
@@ -405,11 +485,14 @@ void in_the_games_list(const fs::path &dir) {
         check(results.size() >= 1, "a list came");
         if (results.empty()) return;
         const std::vector<library_entry> &list = results.front().games;
-        check(list.size() == 3, "two titles and a disc: " + std::to_string(list.size()));
-        if (list.size() != 3) return;
-        check(list[0].label == "Apple Demo" && list[1].label == "Middle" && list[2].label == "Zebra Arcade", "by the names in the packages, in order");
+        check(list.size() == 5, "four titles and a disc: " + std::to_string(list.size()));
+        if (list.size() != 5) return;
+        check(list[0].label == "Apple Demo" && list[1].label == "Middle" && list[2].label == "Night Game" && list[3].label == "Packed Game" &&
+                  list[4].label == "Zebra Arcade", "by the names in the packages, in order");
+        check(list[2].detail.ends_with((fs::path("xbla") / "Night Game").string()), "its own folder, not the console's: " + list[2].detail);
+        check(list[3].path == (games / "Packed.zip").string() && list[3].system == jsm::systems::XBOX360, "one in a zip: " + list[3].path);
         check(list[0].detail.find("Demo, trial") != std::string::npos && list[0].detail.find("sub") != std::string::npos, list[0].detail);
-        check(list[2].detail.find("Arcade, full game") != std::string::npos && list[2].system == jsm::systems::XBOX360 && !list[2].machine, list[2].detail);
+        check(list[4].detail.find("Arcade, full game") != std::string::npos && list[4].system == jsm::systems::XBOX360 && !list[4].machine, list[4].detail);
     }
 }
 } // namespace
@@ -423,6 +506,7 @@ int main(int argc, char **argv) {
     on_a_drive();
     told_by_contents(dir / "told");
     before_a_start(dir / "start");
+    in_a_zip(dir / "zip");
     a_players_drive(dir / "player");
     in_the_games_list(dir);
     fs::remove_all(dir, ec);

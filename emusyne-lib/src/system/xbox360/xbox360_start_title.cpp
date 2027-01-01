@@ -18,16 +18,17 @@
 namespace XBOX360 {
 
 bool core::insert_title(read_file_buf &file) {
-    const u64 size = file.reference_only ? file.file_size : file.buf.size;
-    if (!file.reference_only || size < xbox360_content::PACKAGE_HEADER_BYTES) return false;
     std::vector<u8> head(xbox360_content::PACKAGE_HEADER_BYTES);
-    {
+    if (file.reference_only) {
         const std::string path = std::string(file.path) + "/" + file.name;
-        std::FILE *const f = std::fopen(path.c_str(), "rb");
+        std::FILE *const f = file.file_size < head.size() ? nullptr : std::fopen(path.c_str(), "rb");
         if (!f) return false;
         const bool whole = std::fread(head.data(), 1, head.size(), f) == head.size();
         std::fclose(f);
         if (!whole) return false;
+    } else { // (the header alone, of a package in a zip)
+        if (file.buf.size != head.size()) return false;
+        std::memcpy(head.data(), file.buf.ptr, head.size());
     }
     xbox360_content::package_header title;
     std::string why;

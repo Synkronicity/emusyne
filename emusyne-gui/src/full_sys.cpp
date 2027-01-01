@@ -454,6 +454,8 @@ static u32 mfs_add_path(multi_file_set *ROMs, const char *path, bool is_folder, 
         return 0;
     }
 
+    // (An Xbox 360 title in a package, in a zip or not.)
+    if (which == jsm::systems::XBOX360 && xbox360_game_content::add_title_package(*ROMs, path)) return 1;
     if (str_ends_with_zip(path))
         return mfs_add_zip_pick(ROMs, path, which) != 0;
     if (str_ends_with_ci(path, ".gdi"))
@@ -474,7 +476,6 @@ static u32 mfs_add_path(multi_file_set *ROMs, const char *path, bool is_folder, 
     }
     if (str_ends_with_ci(path, ".ccd"))
         return mfs_add_ccd_path(ROMs, path);
-    if (which == jsm::systems::XBOX360 && xbox360_game_content::add_title_package(*ROMs, path)) return 1;
     // An Xbox game disc shares .iso with every other disc: its XDVDFS descriptor tells them apart.
     u64 partition{}, partition_bytes{};
     if (str_ends_with_ci(path, ".xiso") || compressed_disc_name(path) ||
