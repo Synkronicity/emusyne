@@ -1128,6 +1128,14 @@ struct imgui_emusyne_app {
     bool show_xbox360_drives{};
     bool xbox360_drives_was_showing{};
     int xbox360_drives_take_off{-1};
+    // An arcade game or a demo started from its file goes on the drive first, and the start waits (xbox360_title_install.cpp).
+    bool x360_title_install_holds_launch();
+    void poll_x360_title_install();
+    void close_x360_title_notice();
+    const full_system *x360_title_for{};
+    std::string x360_title_name, x360_title_notice_title;
+    u64 x360_title_since_ms{};
+    bool x360_title_waits{}, x360_title_notice{}, x360_title_placed{}, x360_title_off{};
     bool show_xbox360_updates{};
     bool xbox360_updates_was_showing{};
     int xbox360_updates_power{-1};

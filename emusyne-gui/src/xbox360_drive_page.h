@@ -1,6 +1,7 @@
 #pragma once
 #include <atomic>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -81,6 +82,9 @@ struct xbox360_drive_page {
     void choose(imgui_emusyne_app &app, const row &r);
     void install_chosen(imgui_emusyne_app &app);
     void take_off(imgui_emusyne_app &app, size_t title);
+    // One package put on a drive that is open already, before the game in it starts; `then` is told by the window (collect).
+    void install_for_start(std::unique_ptr<xbox360_game_content::opened_drive> opened, std::string drive_path, std::string package,
+                           std::string name, std::function<void(xbox360_content::install_result, const std::string &)> then);
     [[nodiscard]] size_t chosen_count() const;
     [[nodiscard]] u64 chosen_bytes() const;
     [[nodiscard]] static std::string title_kind(u32 content_type, const xbox360_content::license_summary &licenses);

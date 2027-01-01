@@ -107,6 +107,8 @@ struct console_ui {
     // One that refuse_off_on_host raised can turn its system on here.
     void render_load_error(imgui_emusyne_app &app);
     void leave_menu() { menu_open = false; resume_pending = false; }
+    // A game that was loaded and is not to start: back to where it was chosen.
+    void leave_game(imgui_emusyne_app &app) { quit_game(app); }
     // The menu hotkey (Esc) over a running game: its menu opens at the next render_in_game.
     void open_menu() { menu_asked = true; }
     void toggle_fullscreen(imgui_emusyne_app &app);

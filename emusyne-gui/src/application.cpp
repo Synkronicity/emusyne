@@ -19325,7 +19325,7 @@ void imgui_emusyne_app::do_play()
                             "Emusyne is putting games on the Xbox 360's hard drive or taking them off. Start this game when that is done.");
             return;
         }
-        if (which == jsm::systems::XBOX360 && x360_updates_hold_launch()) return;
+        if (which == jsm::systems::XBOX360 && (x360_updates_hold_launch() || x360_title_install_holds_launch())) return;
 #endif
         if (fsys->machine_bundle_id.empty() && fsys->construction_request.mode) {
             const hardware_catalog &catalog = get_hardware_catalog();
@@ -21670,6 +21670,7 @@ void imgui_emusyne_app::end_frame_ui()
     ask_xbox360();
     watch_disk_space();
     poll_x360_update();
+    poll_x360_title_install();
     render_insignia_notice();
     render_load_error();
     render_machine_stopped();

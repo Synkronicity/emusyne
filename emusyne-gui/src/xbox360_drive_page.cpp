@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <memory>
+#include <utility>
 
 #include "application.h"
 #include "folder_dialog.h"
@@ -90,8 +91,8 @@ void xbox360_drive_page::start(job_t what, std::function<std::function<void()>()
     done_bytes.store(0);
     total_bytes.store(0);
     job.store(what);
-    worker = std::thread([this, work = std::move(work)] {
-        std::function<void()> then = work();
+    worker = std::thread([this, work = std::move(work)]() mutable {
+        std::function<void()> then = std::exchange(work, nullptr)(); // (what the work held, a drive, goes with it)
         const std::lock_guard held(lock);
         finished = std::move(then);
     });
@@ -494,6 +495,34 @@ void xbox360_drive_page::install_chosen(imgui_emusyne_app &app) {
             say(text, !problems.empty());
             if (!off && problems.empty()) view = view_t::drive;
         };
+    });
+}
+
+void xbox360_drive_page::install_for_start(std::unique_ptr<gc::opened_drive> opened, std::string drive_path, std::string package, std::string name,
+                                           std::function<void(install_result, const std::string &)> then) {
+    // (A reading or a looking of the page's: done in a moment, or given up.)
+    cancel.store(true);
+    if (worker.joinable()) worker.join();
+    {
+        const std::lock_guard held(lock);
+        finished = nullptr;
+        job_name = std::move(name), job_at = job_of = 1;
+    }
+    known = false;
+    start(job_t::installing, [this, drive = std::shared_ptr<gc::opened_drive>(std::move(opened)), drive_path = std::move(drive_path),
+                              package = std::move(package), then = std::move(then)]() -> std::function<void()> {
+        std::string why, close_error;
+        xbox360_content::installed_title placed;
+        install_result result = gc::install_title_package(*drive, drive_path, package, [this](install_step step, u64 done, u64 total) {
+            copying.store(step == install_step::copying);
+            done_bytes.store(done);
+            total_bytes.store(total);
+            return !cancel.load();
+        }, placed, why);
+        const bool whole = result == install_result::installed || result == install_result::there_already;
+        if (!(whole ? gc::close_drive(*drive, close_error) : gc::close_and_shrink(*drive, close_error)) && whole)
+            result = install_result::failed, why = close_error;
+        return [then, result, why] { then(result, why); };
     });
 }
 
