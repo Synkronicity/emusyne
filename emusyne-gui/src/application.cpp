@@ -5139,6 +5139,8 @@ void imgui_emusyne_app::emu_thread_produce()
             el1_stopped.store(true, std::memory_order_release);
             return;
         }
+        // (WHP's guard takes a thread for stuck that has not left the VM for a minute, unless frames go on.)
+        el1::note_progress();
         if (!skip_output) fsys->check_new_frame();
     } else fsys->advance_time(0, 0, 1);
 #if XBOX_BOOT_DIAG && EMUSYNE_HAS_CORE(xbox)
