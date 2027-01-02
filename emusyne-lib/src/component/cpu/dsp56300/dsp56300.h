@@ -145,7 +145,29 @@ struct core {
     std::array<u32, 0x800> y_rom{};
     [[nodiscard]] bool has_y_rom() const { return y_rom_image != nullptr; }
     void load_computed_y_rom();
-    alignas(4096) std::array<u32, 0x400> mix{}; // GP MIXBUF, shared with the voice processor
+    alignas(4096) std::array<std::array<u32, 0x400>, 2> mix{}; // GP MIXBUF ping-pong SRAM, shared with the voice processor
+    u8 mixbuf_bank{};
+    u32 mixbuf_valid_mask{};
+    u32 read_mixbuf(u32 index, bool gated) const {
+        const u32 bank = __atomic_load_n(&mixbuf_bank, __ATOMIC_ACQUIRE) & 1u;
+        if (gated && !(__atomic_load_n(&mixbuf_valid_mask, __ATOMIC_ACQUIRE) & (1u << (index >> 5)))) return 0;
+        return mix[bank][index];
+    }
+    void write_mixbuf(u32 index, u32 value) {
+        const u32 bank = __atomic_load_n(&mixbuf_bank, __ATOMIC_ACQUIRE) & 1u;
+        mix[bank][index] = value & 0xffffffu;
+    }
+    void commit_voice_mix(u32 valid_mask, std::span<const u32, 0x400> samples) {
+        const u8 next_bank = static_cast<u8>((mixbuf_bank ^ 1u) & 1u);
+        auto &bank = mix[next_bank];
+        for (u32 bin = 0; bin < 32; ++bin) {
+            if (!(valid_mask & (1u << bin))) continue;
+            const u32 base = bin * 32;
+            for (u32 k = 0; k < 32; ++k) bank[base + k] = samples[base + k] & 0xffffffu;
+        }
+        __atomic_store_n(&mixbuf_valid_mask, valid_mask, __ATOMIC_RELEASE);
+        __atomic_store_n(&mixbuf_bank, next_bank, __ATOMIC_RELEASE);
+    }
     u64 program_revision{};
     struct cache_statistics { u64 hits{}, misses{}, replacements{}; } decode_cache_stats;
     enum class fault : u8 { none, opcode, program_address, data_address, stack, mode, bootstrap, dma };

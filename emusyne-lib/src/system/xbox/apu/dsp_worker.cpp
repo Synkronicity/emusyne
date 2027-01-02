@@ -114,7 +114,7 @@ void core::run_dsp_job(const APU::dsp_worker::job &job) {
     run_dsps(job.end);
     if (!job.frame) return;
     if (apu_host.surround.age < ~0u) ++apu_host.surround.age;
-    if (job.mixed) apu.mix() = w.mixes[w.frames_run % w.mixes_kept];
+    if (job.mixed) apu.gp.commit_voice_mix(job.valid_mask, w.mixes[w.frames_run % w.mixes_kept]);
 #ifdef EMUSYNE_AUDIO_CAPTURE
     apu_host.watch.mixed_now = job.mixed;
 #endif
@@ -174,19 +174,21 @@ void core::post_dsp_frame(u64 end, bool ep_frame, [[maybe_unused]] bool renderin
                           static_cast<unsigned long long>(w.frames_posted), watch.wait_lines.take_held());
     watch_voice_mix(w.frames_posted, mixed, rendering);
 #endif
+    u32 valid_mask = 0;
     if (mixed) {
         w.mixes[w.frames_posted % w.mixes_kept] = apu.voice_output;
+        valid_mask = apu.voice_output_valid_mask;
         apu.voice_output_ready = false;
     }
     ++w.frames_posted;
-    push_dsp_job({end, true, ep_frame, mixed});
+    push_dsp_job({end, true, ep_frame, mixed, valid_mask});
     if (w.in_step) dsp_join();
 }
 
 void core::dsp_join() {
     auto &w = apu_host.dsps;
     if (!w.enabled || on_apu_thread()) return;
-    if (w.due > w.posted_to) push_dsp_job({w.due, false, false, false});
+    if (w.due > w.posted_to) push_dsp_job({w.due, false, false, false, 0});
     const u64 posted = w.posted.load(std::memory_order_relaxed);
     if (w.done.load(std::memory_order_acquire) != posted) {
         ++w.waits;
@@ -203,7 +205,7 @@ void core::dsp_join() {
 void core::check_dsp_tables() {
     auto &w = apu_host.dsps;
     if (!w.stale && !dsp_tables_changed()) return;
-    if (w.due > w.posted_to) push_dsp_job({w.due, false, false, false});
+    if (w.due > w.posted_to) push_dsp_job({w.due, false, false, false, 0});
     find_dsp_pages();
 }
 

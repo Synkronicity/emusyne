@@ -105,6 +105,8 @@ void load_shadow(core &shadow, const core &dsp) {
     shadow.y_rom = dsp.y_rom;
     shadow.program = dsp.program;
     shadow.mix = dsp.mix;
+    shadow.mixbuf_bank = dsp.mixbuf_bank;
+    shadow.mixbuf_valid_mask = dsp.mixbuf_valid_mask;
     shadow.dma = dsp.dma;
     shadow.program_revision = dsp.program_revision;
     shadow.reset_control = dsp.reset_control;
@@ -194,7 +196,10 @@ std::string compare(const core &jit_core, const core &shadow) {
     differ_array("x", jit_core.x, shadow.x, report);
     differ_array("y", jit_core.y, shadow.y, report);
     differ_array("p", jit_core.program, shadow.program, report);
-    differ_array("mix", jit_core.mix, shadow.mix, report);
+    differ_array("mix[0]", jit_core.mix[0], shadow.mix[0], report);
+    differ_array("mix[1]", jit_core.mix[1], shadow.mix[1], report);
+    differ("mixbuf_bank", static_cast<u32>(jit_core.mixbuf_bank), static_cast<u32>(shadow.mixbuf_bank), report);
+    differ("mixbuf_valid_mask", jit_core.mixbuf_valid_mask, shadow.mixbuf_valid_mask, report);
     const auto &da = jit_core.dma, &db = shadow.dma;
     differ("dma.next", da.next, db.next, report);
     differ("dma.start", da.start, db.start, report);
@@ -422,6 +427,8 @@ bool core::jit_run(u64 budget, u64 &executed, u32 &reason) {
                 y = shadow.y;
                 program = shadow.program;
                 mix = shadow.mix;
+                mixbuf_bank = shadow.mixbuf_bank;
+                mixbuf_valid_mask = shadow.mixbuf_valid_mask;
                 dma = shadow.dma;
                 program_revision = shadow.program_revision;
             }

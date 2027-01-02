@@ -7,8 +7,9 @@
 #include <cstring>
 #include "helpers/test_env.h"
 
-// X's three pages (0-0xbff), the GP's MIXBUF at 0xc00 and again at 0x1400; Y's: the GP's two, the
-// EP's one, of which its 256 words are the start.
+// X's three pages (0-0xbff); Y's: the GP's two, the EP's one, of which its 256 words are the start.
+// GP MIXBUF (0xc00-0xfff and 0x1400-0x17ff) is left unmapped so accesses fault once and route
+// through the checked X-memory helpers, honoring ping-pong bank selection and valid-mask gating.
 namespace DSP56300::JIT {
 namespace {
 window_backend backend;
@@ -55,7 +56,7 @@ bool window_ready(core &dsp) {
     if (dsp.window_tried || !backend.resident || !backend.resident() || fastmem_off()) return false;
     dsp.window_tried = true;
     const auto page = [](const void *p) { return !(reinterpret_cast<uintptr_t>(p) & 4095); };
-    if (!page(dsp.x.data()) || !page(dsp.y.data()) || !page(dsp.mix.data())) {
+    if (!page(dsp.x.data()) || !page(dsp.y.data())) {
         std::fprintf(stderr, "[dsp-jit] the %s's memories are not page-aligned: no window\n", dsp.model == kind::general ? "GP" : "EP");
         return false;
     }
@@ -64,7 +65,6 @@ bool window_ready(core &dsp) {
     const u64 at = reinterpret_cast<u64>(w);
     const bool gp = dsp.model == kind::general;
     bool ok = backend.map(at, dsp.x.data(), 0x3000);
-    if (gp) ok = ok && backend.map(at + 0x3000, dsp.mix.data(), 0x1000) && backend.map(at + 0x5000, dsp.mix.data(), 0x1000);
     ok = ok && backend.map(at + core::y_window, dsp.y.data(), gp ? 0x2000 : 0x1000);
     if (!ok) {
         std::fprintf(stderr, "[dsp-jit] the %s's window did not map: none\n", gp ? "GP" : "EP");

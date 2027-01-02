@@ -1075,7 +1075,7 @@ bool prepare_multipass(const voice_job &job, voice_frame &out, const std::array<
 
 bool render_frame(std::span<voice_job> jobs, std::array<i64, 1024> &mix, const std::array<u8, 32> &headroom,
                   void *context, sample_reader read, size_t &failed, sample_reader physical, u32 ssl_table,
-                  const three_d_setup *three_d, page_map map) {
+                  const three_d_setup *three_d, page_map map, u32 *touched_bins) {
 
     thread_local std::vector<voice_frame> frames;
     thread_local std::vector<filter_lane> lanes;
@@ -1184,6 +1184,7 @@ bool render_frame(std::span<voice_job> jobs, std::array<i64, 1024> &mix, const s
     }();
     alignas(16) std::array<f32, 1024> bins;
     std::bitset<32> touched;
+    u32 pass_touched = 0;
     for (size_t n = 0; n < jobs.size(); ++n) {
         auto &frame = frames[n];
         if (!frame.audible) {
@@ -1212,6 +1213,7 @@ bool render_frame(std::span<voice_job> jobs, std::array<i64, 1024> &mix, const s
                 frame.state.route_gain[route] = 0.0f;
                 continue;
             }
+            pass_touched |= 1u << bin;
             const u32 shift = headroom[bin];
             const f32 to = attenuation == 0xfff ? 0.0f : static_cast<f32>((static_cast<u64>(attenuation_gain(static_cast<i32>(attenuation) + lfo)) * level) >> 11);
             const f32 from = frame.state.gains ? frame.state.route_gain[route] : 0.0f;
@@ -1250,6 +1252,7 @@ bool render_frame(std::span<voice_job> jobs, std::array<i64, 1024> &mix, const s
         jobs[n].played = static_cast<u8>(frames[n].played);
 #endif
     }
+    if (touched_bins) *touched_bins |= pass_touched;
     return true;
 }
 

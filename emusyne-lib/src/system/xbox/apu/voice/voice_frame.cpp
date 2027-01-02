@@ -151,8 +151,12 @@ bool core::process_voice_frame() {
         }
     } timing;
     auto &voices = apu.front_end.voices;
-    if (!apu.voice_tables[0]) return true;
-    if (!(apu_pci.command & 4)) return true;
+    if (!apu.voice_tables[0] || !(apu_pci.command & 4)) {
+        if (apu.voice_output_valid_mask) apu.voice_output = {};
+        apu.voice_output_valid_mask = 0;
+        apu.voice_output_ready = true;
+        return true;
+    }
     const auto word = [&](u16 handle, u32 offset, u32 &value) {
         const u64 address = static_cast<u64>(apu.voice_tables[0]) + static_cast<u64>(handle) * 128 + offset;
         if ((address & 3) || address > 0xfffffffcu) return false;
@@ -215,6 +219,7 @@ bool core::process_voice_frame() {
         if (!walk_idle_voices(true)) return false;
     }
     std::array<i64, 1024> mix{};
+    u32 touched_bins = 0;
     size_t failed = 0;
     // The voices play in list order. A multipass voice (CFG_FMT bit 21) takes its source from a bin
     // as the voices before it left it. A bin can serve several submixes in turn: Doom 3 pairs each
@@ -224,7 +229,7 @@ bool core::process_voice_frame() {
     const APU::VOICE::three_d_setup three_d{apu.front_end.hrtf_submixes, apu.front_end.hrtf_headroom, apu.voice_tables[3]};
     const auto render = [&](size_t first, size_t count) {
         if (APU::VOICE::render_frame(std::span(jobs.data() + first, count), mix, apu.front_end.headroom, this, sample_read, failed,
-                                    physical_read, apu.voice_tables[2], &three_d, physical_page)) return true;
+                                    physical_read, apu.voice_tables[2], &three_d, physical_page, &touched_bins)) return true;
         failed += first;
         apu_fail(access_kind::voice_execution, order[failed].address + 4, jobs[failed].record[1], 4);
         return false;
@@ -312,6 +317,7 @@ bool core::process_voice_frame() {
         }
 #endif
     }
+    apu.voice_output_valid_mask = touched_bins;
     apu.voice_output_ready = true;
 #if XBOX_BOOT_DIAG
     ++apu.voice_stats.frames;
@@ -364,7 +370,7 @@ void core::mix_without_dsps(bool rendered) {
 
 void core::publish_voice_frame() {
     if (!apu.voice_output_ready) return;
-    apu.mix() = apu.voice_output;
+    apu.gp.commit_voice_mix(apu.voice_output_valid_mask, apu.voice_output);
     apu.voice_output_ready = false;
 }
 }

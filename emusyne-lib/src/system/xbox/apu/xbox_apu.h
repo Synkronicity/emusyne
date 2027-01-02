@@ -40,12 +40,13 @@ struct core {
         u32 peak{};
     } voice_stats;
 #endif
-    std::array<u32, 0x400> &mix() { return gp.mix; }
-    const std::array<u32, 0x400> &mix() const { return gp.mix; }
+    std::array<u32, 0x400> &mix() { return gp.mix[__atomic_load_n(&gp.mixbuf_bank, __ATOMIC_ACQUIRE) & 1u]; }
+    const std::array<u32, 0x400> &mix() const { return gp.mix[__atomic_load_n(&gp.mixbuf_bank, __ATOMIC_ACQUIRE) & 1u]; }
     // The voice processor's last frame, the 32 bins clamped to 24 bits, until the next frame's
     // start puts it in the GP's MIXBUF: the GP mixes the frame the voices rendered the frame
     // before.
     std::array<u32, 0x400> voice_output{};
+    u32 voice_output_valid_mask{};
     bool voice_output_ready{};
     // A frame started while the driver held the voices (the front end halted, to edit the lists): they render
     // when it lets them go, still in time for the next frame's start when the hold was the usual few
@@ -66,6 +67,7 @@ struct core {
         gp.reset();
         ep.reset();
         voice_output = {};
+        voice_output_valid_mask = 0;
         voice_output_ready = false;
         voice_render_owed = false;
         voice_tables = {};

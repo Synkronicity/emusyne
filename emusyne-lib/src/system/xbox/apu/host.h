@@ -87,6 +87,7 @@ struct dsp_worker {
     struct job {
         u64 end{};
         bool frame{}, ep_frame{}, mixed{};
+        u32 valid_mask{};
     };
     static constexpr u32 queue = 256, mixes_kept = 4, longest_table = 1024;
     std::array<job, queue> jobs{};

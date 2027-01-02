@@ -45,7 +45,7 @@ struct voice_job {
 struct three_d_setup { std::array<u8, 4> submixes{}; u8 headroom{}; u32 hrtf_table{}; };
 bool render_frame(std::span<voice_job> jobs, std::array<i64, 1024> &mix, const std::array<u8, 32> &headroom,
                   void *context, sample_reader read, size_t &failed, sample_reader physical = nullptr, u32 ssl_table = 0,
-                  const three_d_setup *three_d = nullptr, page_map map = nullptr);
+                  const three_d_setup *three_d = nullptr, page_map map = nullptr, u32 *touched_bins = nullptr);
 bool render_pcm(std::array<u32, 32> &record, std::array<i64, 1024> &mix,
                 const std::array<u8, 32> &headroom, voice_state &state, bool &ended, void *context,
                 sample_reader read);

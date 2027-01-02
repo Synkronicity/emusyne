@@ -72,6 +72,11 @@ bool core::write_reset(u32 value) {
         cpu = execution{};
         dma = {};
         budget_debt = 0;
+        if (model == kind::general && value == 0) {
+            mix = {};
+            __atomic_store_n(&mixbuf_valid_mask, u32{0}, __ATOMIC_RELEASE);
+            __atomic_store_n(&mixbuf_bank, u8{0}, __ATOMIC_RELEASE);
+        }
     } else if (reset_control != 3) {
         // Release bootstraps P RAM from scratch page zero. The dashboard's DirectSound supplies an
         // EP program there and drives it.

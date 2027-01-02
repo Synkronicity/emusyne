@@ -612,7 +612,7 @@ struct emitter {
     std::set<std::pair<u32, u32>> spin_edges;
     std::map<std::pair<u32, u32>, u32> spin_period;
     i64 o_pc{}, o_sr{}, o_omr{}, o_sp{}, o_sc{}, o_sz{}, o_ep{}, o_vba{}, o_la{}, o_lc{}, o_stack{}, o_data{}, o_r{}, o_n{}, o_acc{};
-    i64 o_instructions{}, o_x{}, o_y{}, o_y_rom{}, o_mix{}, o_exit{};
+    i64 o_instructions{}, o_x{}, o_y{}, o_y_rom{}, o_exit{};
     i64 o_repeat_left{}, o_repeat_pc{}, o_repeat_opcode{}, o_saved_lc{}, o_pending{}, o_halted{};
     i64 o_vector_pc{}, o_vector_left{}, o_resume_pc{}, o_stopped{}, o_fault_word{}, o_illegal_pc{};
     i64 o_status{}, o_control{}, o_serial{}, o_encoder_ca{}, o_frame_wait{};
@@ -655,7 +655,6 @@ struct emitter {
         o_x = off(&dsp.x[0]);
         o_y = off(&dsp.y[0]);
         o_y_rom = off(&dsp.y_rom[0]);
-        o_mix = off(&dsp.mix[0]);
         o_exit = off(&dsp.jit_exit);
         o_repeat_left = off(&dsp.cpu.repeat_left);
         o_repeat_pc = off(&dsp.cpu.repeat_pc);
@@ -1444,7 +1443,7 @@ struct emitter {
         }
     }
 
-    struct place_t { enum { ram, rom, peripheral, invalid } where{invalid}; bool dynamic{}, window{}; i64 offset{}; MIR_reg_t offset_reg{}; u32 address{}; u8 scale{1}; };
+    struct place_t { enum { ram, rom, mix, peripheral, invalid } where{invalid}; bool dynamic{}, window{}; i64 offset{}; MIR_reg_t offset_reg{}; u32 address{}; u8 scale{1}; };
     static i64 window_offset(bool y) { return y ? static_cast<i64>(core::y_window) : 0; }
     place_t static_place(bool y, u32 a) {
         place_t p;
@@ -1465,12 +1464,8 @@ struct emitter {
             if (e < 0xc00u) {
                 p.where = place_t::ram;
                 p.offset = o_x + 4 * static_cast<i64>(e);
-            } else if (e < 0x1000u) {
-                p.where = place_t::ram;
-                p.offset = o_mix + 4 * static_cast<i64>(e - 0xc00);
-            } else if (e >= 0x1400 && e < 0x1800) {
-                p.where = place_t::ram;
-                p.offset = o_mix + 4 * static_cast<i64>(e - 0x1400);
+            } else if (e < 0x1000u || (e >= 0x1400u && e < 0x1800u)) {
+                p.where = place_t::mix;
             }
             return p;
         }
@@ -1499,66 +1494,36 @@ struct emitter {
         p.where = place_t::ram;
         p.dynamic = true;
         const bool gp = dsp.model == kind::general;
-        if (y == gp) {
+        // Direct RAM fast-path covers X:0-BFF (both GP and EP) and GP Y:0-7FF. GP MIXBUF
+        // (X:C00-FFF and X:1400-17FF) takes the miss path to honor ping-pong bank selection and
+        // per-bin valid-mask gating.
+        if (!y || gp) {
             branch(MIR_UBGE, miss, reg_op(a), int_op(y ? 0x800 : 0xc00));
             p.offset = y ? o_y : o_x;
             p.offset_reg = a;
             p.scale = 4;
             return p;
         }
-        if (y) {
-            // The EP's 13-bit Y decode.
-            p.offset_reg = temp();
-            const MIR_reg_t o = p.offset_reg;
-            emit(MIR_AND, reg_op(o), reg_op(a), int_op(0x1fff));
-            if (!load) {
-                branch(MIR_UBGE, miss, reg_op(o), int_op(0x100));
-                emit(MIR_LSH, reg_op(o), reg_op(o), int_op(2));
-                emit(MIR_ADD, reg_op(o), reg_op(o), int_op(o_y));
-                return p;
-            }
-            const MIR_label_t rom = label(), done = label();
-            branch(MIR_UBGE, rom, reg_op(o), int_op(0x100));
-            emit(MIR_LSH, reg_op(o), reg_op(o), int_op(2));
-            emit(MIR_ADD, reg_op(o), reg_op(o), int_op(o_y));
-            jmp(done);
-            place(rom);
-            emit(MIR_SUB, reg_op(o), reg_op(o), int_op(0x800));
-            branch(MIR_UBGE, miss, reg_op(o), int_op(0x800));
-            emit(MIR_LSH, reg_op(o), reg_op(o), int_op(2));
-            emit(MIR_ADD, reg_op(o), reg_op(o), int_op(o_y_rom));
-            place(done);
-            return p;
-        }
-        if (fast) {
-            // The GP's X RAM and both MIXBUF places.
-            const MIR_label_t ok = label();
-            branch(MIR_UBLT, ok, reg_op(a), int_op(0x1000));
-            branch(MIR_UBGE, miss, reg_op(compute(MIR_SUB, reg_op(a), int_op(0x1400))), int_op(0x400));
-            place(ok);
-            p.window = true;
-            p.offset = window_offset(false);
-            p.offset_reg = a;
-            return p;
-        }
+        // The EP's 13-bit Y decode.
         p.offset_reg = temp();
         const MIR_reg_t o = p.offset_reg;
-        const MIR_label_t high = label(), upper = label(), done = label();
-        branch(MIR_UBGE, high, reg_op(a), int_op(0xc00));
-        emit(MIR_LSH, reg_op(o), reg_op(a), int_op(2));
-        emit(MIR_ADD, reg_op(o), reg_op(o), int_op(o_x));
-        jmp(done);
-        place(high);
-        branch(MIR_UBGE, upper, reg_op(a), int_op(0x1000));
-        emit(MIR_SUB, reg_op(o), reg_op(a), int_op(0xc00));
+        emit(MIR_AND, reg_op(o), reg_op(a), int_op(0x1fff));
+        if (!load) {
+            branch(MIR_UBGE, miss, reg_op(o), int_op(0x100));
+            emit(MIR_LSH, reg_op(o), reg_op(o), int_op(2));
+            emit(MIR_ADD, reg_op(o), reg_op(o), int_op(o_y));
+            return p;
+        }
+        const MIR_label_t rom = label(), done = label();
+        branch(MIR_UBGE, rom, reg_op(o), int_op(0x100));
         emit(MIR_LSH, reg_op(o), reg_op(o), int_op(2));
-        emit(MIR_ADD, reg_op(o), reg_op(o), int_op(o_mix));
+        emit(MIR_ADD, reg_op(o), reg_op(o), int_op(o_y));
         jmp(done);
-        place(upper);
-        emit(MIR_SUB, reg_op(o), reg_op(a), int_op(0x1400));
-        branch(MIR_UBGE, miss, reg_op(o), int_op(0x400));
+        place(rom);
+        emit(MIR_SUB, reg_op(o), reg_op(o), int_op(0x800));
+        branch(MIR_UBGE, miss, reg_op(o), int_op(0x800));
         emit(MIR_LSH, reg_op(o), reg_op(o), int_op(2));
-        emit(MIR_ADD, reg_op(o), reg_op(o), int_op(o_mix));
+        emit(MIR_ADD, reg_op(o), reg_op(o), int_op(o_y_rom));
         place(done);
         return p;
     }
@@ -1812,7 +1777,7 @@ struct emitter {
             const place_t p = static_place(y, a.value);
             if (p.where == place_t::ram || p.where == place_t::rom) return mov(ram(p));
             if (p.where == place_t::peripheral && !y && peripheral_readable(dsp.model, p.address)) return read_peripheral(p.address);
-            if (past_gp_memory(y, a.value)) {
+            if (p.where == place_t::mix || past_gp_memory(y, a.value)) {
                 const MIR_reg_t v = temp();
                 read_helper(y, mov(int_op(a.value)), v);
                 return v;
@@ -1866,7 +1831,7 @@ struct emitter {
                 mark_leave(write_peripheral(p.address, v));
                 return;
             }
-            if (past_gp_memory(y, a.value)) {
+            if (p.where == place_t::mix || past_gp_memory(y, a.value)) {
                 write_helper(y, mov(int_op(a.value)), v);
                 return;
             }

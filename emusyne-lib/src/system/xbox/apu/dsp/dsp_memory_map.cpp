@@ -5,10 +5,12 @@
 
 namespace DSP56300 {
 namespace {
-// GP X:C00..FFF is a second view of MIXBUF (X:1400..17FF), not RAM of its own. The retail GP
-// programs depend on it: the boot sound's adds its effect returns into X:C00/C20 and sends
-// X:C00..C3F to the output FIFO without ever copying the voice mix there, which is only the mix
-// if those words are MIXBUF bins 0 and 1.
+// GP X:C00..FFF and X:1400..17FF are two views of the same ping-pong MIXBUF SRAM (2 banks, flipped
+// every 32-sample VP frame). The retail GP programs depend on the alias: the boot sound adds its
+// effect returns into X:C00/C20 and sends X:C00..C3F to the output FIFO without ever copying the
+// voice mix there. Reads from X:1400..17FF are gated by the per-mixbin VP valid mask, while reads
+// from X:C00..FFF are un-gated and expose the active bank directly; writes to either aperture target
+// the active bank without setting valid-mask bits.
 constexpr u32 mix_alias = 0xc00;
 bool in_mix_alias(kind model, u32 address) { return model == kind::general && address >= mix_alias && address < mix_alias + 0x400; }
 // The EP's Y bus decodes 13 address bits, so its memories repeat every 2000h words: Y:2000 is Y:0.
@@ -36,9 +38,9 @@ bool core::host_logging() {
 }
 
 bool core::read_memory(u32 offset, u32 &value) const {
-    if (in_mix_alias(model, offset / 4)) value = mix[offset / 4 - mix_alias];
+    if (in_mix_alias(model, offset / 4)) value = read_mixbuf(offset / 4 - mix_alias, false);
     else if (offset < (model == kind::general ? 0x4000u : 0x3000u)) value = x[offset / 4];
-    else if (model == kind::general && offset >= 0x5000 && offset < 0x6000) value = mix[(offset - 0x5000) / 4];
+    else if (model == kind::general && offset >= 0x5000 && offset < 0x6000) value = read_mixbuf((offset - 0x5000) / 4, true);
     else if (offset >= 0x6000 && offset < (model == kind::general ? 0x8000u : 0x6400u)) value = y[(offset - 0x6000) / 4];
     else if (offset >= 0xa000 && offset < 0xe000) value = program[(offset - 0xa000) / 4];
     else return false;
@@ -47,9 +49,9 @@ bool core::read_memory(u32 offset, u32 &value) const {
 
 bool core::write_memory(u32 offset, u32 value) {
     value &= 0xffffff;
-    if (in_mix_alias(model, offset / 4)) mix[offset / 4 - mix_alias] = value;
+    if (in_mix_alias(model, offset / 4)) write_mixbuf(offset / 4 - mix_alias, value);
     else if (offset < (model == kind::general ? 0x4000u : 0x3000u)) x[offset / 4] = value;
-    else if (model == kind::general && offset >= 0x5000 && offset < 0x6000) mix[(offset - 0x5000) / 4] = value;
+    else if (model == kind::general && offset >= 0x5000 && offset < 0x6000) write_mixbuf((offset - 0x5000) / 4, value);
     else if (offset >= 0x6000 && offset < (model == kind::general ? 0x8000u : 0x6400u)) y[(offset - 0x6000) / 4] = value;
     else if (offset >= 0xa000 && offset < 0xe000) {
         auto &word = program[(offset - 0xa000) / 4];
@@ -119,11 +121,11 @@ bool core::read_data(bool ys, u32 address, u32 &value) const {
             return true;
         }
         if (in_mix_alias(model, a)) {
-            value = mix[a - mix_alias];
+            value = read_mixbuf(a - mix_alias, false);
             return true;
         }
         if (a >= 0x1400 && a < 0x1800) {
-            value = mix[a - 0x1400];
+            value = read_mixbuf(a - 0x1400, true);
             return true;
         }
         note_past_gp_memory(false, address);
@@ -181,11 +183,11 @@ bool core::write_data(bool ys, u32 address, u32 value) {
             return true;
         }
         if (in_mix_alias(model, a)) {
-            mix[a - mix_alias] = value;
+            write_mixbuf(a - mix_alias, value);
             return true;
         }
         if (a >= 0x1400 && a < 0x1800) {
-            mix[a - 0x1400] = value;
+            write_mixbuf(a - 0x1400, value);
             return true;
         }
         note_past_gp_memory(false, address);
